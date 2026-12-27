@@ -103,6 +103,22 @@ jobs:
           PORT: "18007"
           RESULTS_DIR: results/mock-ci-tool-jitter
 
+      - name: Run transient-failure retry mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          WARMUP: "0"
+          TPS: "1"
+          CONCURRENCY: "1"
+          NUM_PROMPTS: "4"
+          MAX_RETRIES: "2"
+          RETRY_BACKOFF_MS: "1"
+          RETRY_BACKOFF_MAX_MS: "10"
+          MOCK_FAIL_COUNT: "2"
+          MOCK_FAIL_STATUS: "429"
+          PORT: "18008"
+          RESULTS_DIR: results/mock-ci-retry
+
       - name: Run closed-loop soak mock smoke test
         run: bash run_all.sh
         env:
