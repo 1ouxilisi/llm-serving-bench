@@ -169,3 +169,8 @@ jobs:
             --max-output-tps-cv-pct 100000 --max-stability-error-rate 1 \
             --min-prefix-cache-hit-rate 0 --max-kv-cache-usage 1 \
             --out results/mock-ci-soak/gate.md --json-out results/mock-ci-soak/gate.json
+          python gate.py \
+            --baseline results/mock-ci-truncated/mock_tp1_cache_on.json \
+            --candidate results/mock-ci-truncated/mock_tp1_cache_on.json \
+            --max-error-rate 0.5 --max-retry-rate 0.5 --max-truncated-rate 0.5 \
+            --out results/mock-ci-truncated/gate.md --json-out results/mock-ci-truncated/gate.json
