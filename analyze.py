@@ -13,6 +13,7 @@ Tables:
   5. SLO attainment    : optional, when bench.py ran with --slo-ttft-ms/--slo-tpot-ms
   6. Time-series       : optional, when bench.py ran with --bucket-seconds
   7. Server metrics    : optional, when bench.py ran with --metrics-url
+  8. Server time-series: optional, when bench.py ran with --metrics-url and --bucket-seconds
 """
 from __future__ import annotations
 
@@ -501,6 +502,75 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                 lines.append(f"> Server metrics warnings for {entry['tag']} {entry['level']}: {'; '.join(map(str, warns))}")
                 lines.append("")
 
+    # 8. Server metrics time series (optional, when both --metrics-url and --bucket-seconds)
+    server_series_entries: list[dict[str, Any]] = []
+    for r in runs:
+        for key, lv in sorted(level_map(r).items(), key=lambda kv: level_sort_key(kv[0])):
+            ss = lv.get("server_series")
+            if isinstance(ss, dict) and ss.get("buckets"):
+                server_series_entries.append({
+                    "tag": str(r.get("tag", "-")),
+                    "level": level_label(key),
+                    "server_series": ss,
+                })
+    if server_series_entries:
+        lines.extend([
+            "## 8. Server metrics time series (vLLM Prometheus)",
+            "",
+            "> Prometheus snapshots aligned to the same `--bucket-seconds` buckets as section 6. Counter deltas use the last snapshot of the previous bucket as baseline; rates divide the delta by the actual snapshot time span; gauge columns show the bucket max.",
+            "",
+            "| tag | level | bucket_s | buckets | samples |",
+            "|---|---|---:|---:|---:|",
+        ])
+        for entry in server_series_entries:
+            ss = entry["server_series"]
+            lines.append(
+                f"| {entry['tag']} | {entry['level']} | {ss.get('bucket_seconds', '-')} | "
+                f"{len(ss.get('buckets') or [])} | {ss.get('samples_total', 0)} |"
+            )
+        lines.append("")
+        for entry in server_series_entries:
+            buckets = entry["server_series"].get("buckets") or []
+            if len(buckets) > 60:
+                lines.append(
+                    f"> {entry['tag']} {entry['level']}: {len(buckets)} server buckets omitted from Markdown; "
+                    "full series is in summary.json."
+                )
+                lines.append("")
+                continue
+            lines.extend([
+                f"### Server time series: {entry['tag']} {entry['level']}",
+                "",
+                "| bucket | start_s | samples | prompt tok/s | gen tok/s | req/s | cache hit | preemptions | KV cache max | running max | waiting max |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ])
+
+            def _srv_num(val: Any, fmt: str = "{:.1f}") -> str:
+                return fmt.format(val) if isinstance(val, (int, float)) else "n/a"
+
+            for b in buckets:
+                rates = b.get("rates") or {}
+                gauges = b.get("gauges") or {}
+                counters = b.get("counters") or {}
+
+                def _srv_max(name: str) -> Any:
+                    return ((gauges.get(name) or {}).get("max"))
+
+                cache_rate = b.get("prefix_cache_hit_rate")
+                cache_txt = f"{float(cache_rate) * 100:.1f}%" if isinstance(cache_rate, (int, float)) else "n/a"
+                kv_max = _srv_max("kv_cache_usage_perc")
+                kv_txt = f"{float(kv_max) * 100:.1f}%" if isinstance(kv_max, (int, float)) else "n/a"
+                lines.append(
+                    f"| {b.get('bucket', '-')} | {b.get('start_s', '-')} | {b.get('samples', 0)} | "
+                    f"{_srv_num(rates.get('prompt_tokens_per_s'))} | "
+                    f"{_srv_num(rates.get('generation_tokens_per_s'))} | "
+                    f"{_srv_num(rates.get('request_success_per_s'), '{:.2f}')} | "
+                    f"{cache_txt} | {_srv_num(counters.get('preemptions'), '{:.0f}')} | "
+                    f"{kv_txt} | {_srv_num(_srv_max('num_requests_running'))} | "
+                    f"{_srv_num(_srv_max('num_requests_waiting'))} |"
+                )
+            lines.append("")
+
     summary = {
         "generated_at": generated,
         "mock_detected": mock_detected,
@@ -530,6 +600,18 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             entries = by_server_tag.get(run_summary["tag"])
             if entries:
                 run_summary["server_metrics"] = entries
+    if server_series_entries:
+        by_ss_tag: dict[str, list[dict[str, Any]]] = {}
+        for entry in server_series_entries:
+            by_ss_tag.setdefault(entry["tag"], []).append({
+                "level": entry["level"],
+                "bucket_seconds": entry["server_series"].get("bucket_seconds"),
+                "buckets": entry["server_series"].get("buckets") or [],
+            })
+        for run_summary in run_summaries:
+            entries = by_ss_tag.get(run_summary["tag"])
+            if entries:
+                run_summary["server_time_series"] = entries
     return "\n".join(lines), summary
 
 
