@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Regression gate for raw llm-serving-bench JSON results.
 
-Compares a candidate run against a baseline at each common concurrency level:
+Compares a candidate run against a baseline at each common load level
+(closed-loop concurrency c=<n> or open-loop request rate r=<n>rps):
   * throughput drop (output tok/s)
   * TTFT p95 increase
   * TPOT p95 increase
@@ -36,13 +37,54 @@ METRIC_LABELS = {
 }
 
 
-def level_map(run: dict[str, Any]) -> dict[int, dict[str, Any]]:
-    out: dict[int, dict[str, Any]] = {}
-    for lv in run.get("levels") or []:
+def level_key(lv: dict[str, Any]) -> tuple[str, float] | None:
+    if lv.get("load_mode") == "open" or (
+        lv.get("concurrency") is None and lv.get("request_rate_rps") is not None
+    ):
         try:
-            out[int(lv.get("concurrency", 0))] = lv
+            return ("open", float(lv.get("request_rate_rps")))
         except (TypeError, ValueError):
-            continue
+            return None
+    try:
+        return ("closed", float(int(lv.get("concurrency", 0))))
+    except (TypeError, ValueError):
+        return None
+
+
+def level_sort_key(key: tuple[str, float]) -> tuple[int, float]:
+    return (0 if key[0] == "closed" else 1, key[1])
+
+
+def key_fields(key: tuple[str, float]) -> dict[str, Any]:
+    if key[0] == "open":
+        return {"load_mode": "open", "concurrency": None, "request_rate_rps": key[1]}
+    return {"load_mode": "closed", "concurrency": int(key[1]), "request_rate_rps": None}
+
+
+def fields_label(fields: dict[str, Any]) -> str:
+    if fields.get("load_mode") == "open" or (
+        fields.get("concurrency") is None and fields.get("request_rate_rps") is not None
+    ):
+        return f"r={float(fields.get('request_rate_rps', 0.0) or 0.0):g}rps"
+    return f"c={fields.get('concurrency')}"
+
+
+def key_label(key: tuple[str, float]) -> str:
+    if key[0] == "open":
+        return f"r={key[1]:g}rps"
+    return f"c={int(key[1])}"
+
+
+def level_value(key: tuple[str, float]) -> int | float:
+    return int(key[1]) if key[0] == "closed" else float(key[1])
+
+
+def level_map(run: dict[str, Any]) -> dict[tuple[str, float], dict[str, Any]]:
+    out: dict[tuple[str, float], dict[str, Any]] = {}
+    for lv in run.get("levels") or []:
+        key = level_key(lv)
+        if key is not None:
+            out[key] = lv
     return out
 
 
@@ -98,9 +140,11 @@ def evaluate_gate(
 ) -> dict[str, Any]:
     base_map = level_map(base_run)
     cand_map = level_map(cand_run)
-    common = sorted(set(base_map) & set(cand_map))
-    missing_in_candidate = sorted(set(base_map) - set(cand_map))
-    missing_in_baseline = sorted(set(cand_map) - set(base_map))
+    common = sorted(set(base_map) & set(cand_map), key=level_sort_key)
+    missing_keys_candidate = sorted(set(base_map) - set(cand_map), key=level_sort_key)
+    missing_keys_baseline = sorted(set(cand_map) - set(base_map), key=level_sort_key)
+    missing_in_candidate = [level_value(k) for k in missing_keys_candidate]
+    missing_in_baseline = [level_value(k) for k in missing_keys_baseline]
 
     levels: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
@@ -211,30 +255,33 @@ def evaluate_gate(
             ))
 
         level_pass = all(ch["passed"] for ch in checks)
-        levels.append({"concurrency": c, "passed": level_pass, "checks": checks})
+        levels.append({**key_fields(c), "passed": level_pass, "checks": checks})
         for ch in checks:
             if not ch["passed"]:
                 failures.append({
-                    "concurrency": c,
+                    **key_fields(c),
                     "metric": ch["metric"],
                     "detail": ch["detail"],
                 })
 
     if not common:
-        failures.append({"concurrency": None, "metric": "coverage", "detail": "no common concurrency levels"})
-    if missing_in_candidate and not allow_missing:
-        for c in missing_in_candidate:
+        failures.append({"load_mode": None, "concurrency": None, "request_rate_rps": None,
+                         "metric": "coverage", "detail": "no common load levels"})
+    if missing_keys_candidate and not allow_missing:
+        for key in missing_keys_candidate:
+            label = "concurrency" if key[0] == "closed" else "request rate"
             failures.append({
-                "concurrency": c,
+                **key_fields(key),
                 "metric": "coverage",
-                "detail": "concurrency level missing in candidate",
+                "detail": f"{label} level missing in candidate",
             })
-    if missing_in_baseline:
-        for c in missing_in_baseline:
+    if missing_keys_baseline:
+        for key in missing_keys_baseline:
+            label = "concurrency" if key[0] == "closed" else "request rate"
             failures.append({
-                "concurrency": c,
+                **key_fields(key),
                 "metric": "coverage",
-                "detail": "concurrency level missing in baseline",
+                "detail": f"{label} level missing in baseline",
             })
 
     thresholds = {
@@ -251,12 +298,14 @@ def evaluate_gate(
             "path": baseline_path,
             "tag": base_run.get("tag"),
             "model": base_run.get("model"),
+            "load_mode": base_run.get("load_mode", "closed"),
             "created_at": base_run.get("created_at"),
         },
         "candidate": {
             "path": candidate_path,
             "tag": cand_run.get("tag"),
             "model": cand_run.get("model"),
+            "load_mode": cand_run.get("load_mode", "closed"),
             "created_at": cand_run.get("created_at"),
         },
         "thresholds": thresholds,
@@ -328,26 +377,27 @@ def render_markdown(result: dict[str, Any]) -> str:
 
     if result["levels"]:
         lines.extend([
-            "| concurrency | metric | baseline | candidate | delta | threshold | result |",
+            "| level | metric | baseline | candidate | delta | threshold | result |",
             "|---|---|---|---|---|---|---|",
         ])
         for lv in result["levels"]:
+            label = fields_label(lv)
             for ch in lv["checks"]:
                 metric = ch["metric"]
                 lines.append(
-                    f"| c={lv['concurrency']} | {METRIC_LABELS.get(metric, metric)} | "
+                    f"| {label} | {METRIC_LABELS.get(metric, metric)} | "
                     f"{_fmt_value(metric, ch['baseline'])} | {_fmt_value(metric, ch['candidate'])} | "
                     f"{_fmt_delta(metric, ch)} | {_fmt_threshold(metric, ch['threshold'])} | "
                     f"{'PASS' if ch['passed'] else 'FAIL'} |"
                 )
         lines.append("")
     else:
-        lines.extend(["No common concurrency levels to compare.", ""])
+        lines.extend(["No common load levels to compare.", ""])
 
     if result["failures"]:
         lines.extend(["## Failures", ""])
         for f in result["failures"]:
-            prefix = f"c={f['concurrency']} " if f.get("concurrency") is not None else ""
+            prefix = f"{fields_label(f)} " if f.get("concurrency") is not None or f.get("request_rate_rps") is not None else ""
             lines.append(f"- {prefix}{METRIC_LABELS.get(f['metric'], f['metric'])}: {f['detail']}")
         lines.append("")
     else:
