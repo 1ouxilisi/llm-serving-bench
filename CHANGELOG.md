@@ -1,3 +1,9 @@
+## v0.17.0 — 2026-12-27
+
+- `gate.py` 新增可选 ITL 绝对阈值 `--max-itl-p95-ms` 与 `--max-itl-max-ms`：按共有档位检查候选 `itl_p95_ms` / `itl_max_ms` 是否超过上限；未启用时行为不变；启用时旧候选缺少对应字段或为 null（旧结果或每个成功请求只有 1 个输出 token）直接判失败，detail 提示需要 bench.py v0.16+。阈值、检查行（`ITL p95 ms` / `ITL max ms`，阈值格式 `<= X.XX ms`）、Markdown 报告与 JSON `thresholds`/`failures` 同步输出；gate JSON schema 升至 `1.4`（bench schema 仍为 `2.13`）。
+- `tests/test_bench.py` 增至 65 项（Linux 65 passed）：新增 ITL p95/max 通过、超限失败、旧结果缺字段失败及 CLI 透传；现有 gate schema 断言更新为 1.4。
+- CI 回归门禁冒烟追加 `--max-itl-p95-ms 100000 --max-itl-max-ms 100000` 兼容性检查；README 新增 v0.17.0 说明并更新已知限制。
+
 # Changelog
 
 ## v0.16.0 — 2026-12-27

@@ -8,6 +8,7 @@ Compares a candidate run against a baseline at each common load level
   * TPOT p95 increase
   * candidate error rate ceiling
   * optional candidate retry-rate and truncated-stream-rate ceilings
+  * optional candidate ITL p95 / max ceilings when benchmarks carried ITL samples
   * optional SLO attainment drop when both runs used --slo-ttft-ms/--slo-tpot-ms
   * optional soak stability checks when levels carry --bucket-seconds data:
     throughput drift, TTFT p95 drift, throughput CV, max bucket error rate,
@@ -42,6 +43,8 @@ METRIC_LABELS = {
     "error_rate": "error rate",
     "retry_rate": "retry rate",
     "truncated_rate": "truncated rate",
+    "itl_p95_ms": "ITL p95 ms",
+    "itl_max_ms": "ITL max ms",
     "slo_attainment": "SLO attainment",
     "output_tps_drift_pct": "stability throughput drift",
     "ttft_p95_drift_pct": "stability TTFT p95 drift",
@@ -159,6 +162,8 @@ def evaluate_gate(
     max_error_rate: float = 0.01,
     max_retry_rate: float | None = None,
     max_truncated_rate: float | None = None,
+    max_itl_p95_ms: float | None = None,
+    max_itl_max_ms: float | None = None,
     max_slo_drop_points: float | None = None,
     max_output_tps_drift_pct: float | None = 15.0,
     max_ttft_p95_drift_pct: float | None = 25.0,
@@ -321,6 +326,55 @@ def evaluate_gate(
                     "truncated_rate", b_trunc, None, passed=False,
                     detail="candidate truncated_rate is missing (run bench.py v0.14+ to track stream completion)",
                     threshold=max_truncated_rate,
+                ))
+
+        # ITL ceilings: candidate absolute health (optional). Missing ITL
+        # metrics on an old candidate or a one-token workload fails loudly.
+        if max_itl_p95_ms is not None:
+            b_itl_raw = b.get("itl_p95_ms")
+            k_itl_raw = k.get("itl_p95_ms")
+            b_itl = float(b_itl_raw) if isinstance(b_itl_raw, (int, float)) else None
+            if isinstance(k_itl_raw, (int, float)):
+                k_itl = float(k_itl_raw)
+                itl_pass = k_itl <= float(max_itl_p95_ms)
+                itl_detail = (
+                    f"{k_itl:.2f} ms > allowed {max_itl_p95_ms:.2f} ms"
+                    if not itl_pass
+                    else f"{k_itl:.2f} ms <= allowed {max_itl_p95_ms:.2f} ms"
+                )
+                checks.append(_check(
+                    "itl_p95_ms", b_itl, k_itl, passed=itl_pass, detail=itl_detail,
+                    delta_pct=pct_change(b_itl, k_itl) if b_itl else None,
+                    threshold=max_itl_p95_ms,
+                ))
+            else:
+                checks.append(_check(
+                    "itl_p95_ms", b_itl, None, passed=False,
+                    detail="candidate itl_p95_ms is missing or null (need bench.py v0.16+ with >1 output token per successful request)",
+                    threshold=max_itl_p95_ms,
+                ))
+        if max_itl_max_ms is not None:
+            b_itl_raw = b.get("itl_max_ms")
+            k_itl_raw = k.get("itl_max_ms")
+            b_itl = float(b_itl_raw) if isinstance(b_itl_raw, (int, float)) else None
+            if isinstance(k_itl_raw, (int, float)):
+                k_itl = float(k_itl_raw)
+                itl_pass = k_itl <= float(max_itl_max_ms)
+                itl_detail = (
+                    f"{k_itl:.2f} ms > allowed {max_itl_max_ms:.2f} ms"
+                    if not itl_pass
+                    else f"{k_itl:.2f} ms <= allowed {max_itl_max_ms:.2f} ms"
+                )
+                checks.append(_check(
+                    "itl_max_ms", b_itl, k_itl, passed=itl_pass, detail=itl_detail,
+                    delta_pct=pct_change(b_itl, k_itl) if b_itl else None,
+                    threshold=max_itl_max_ms,
+                ))
+            else:
+                checks.append(_check(
+                    "itl_max_ms", b_itl, None, passed=False,
+                    detail="candidate itl_max_ms is missing or null (need bench.py v0.16+ with >1 output token per successful request)",
+                    threshold=max_itl_max_ms,
                 ))
 
         # SLO attainment: lower is worse (only if both runs reported SLO metrics).
@@ -544,6 +598,8 @@ def evaluate_gate(
         "max_error_rate": max_error_rate,
         "max_retry_rate": max_retry_rate,
         "max_truncated_rate": max_truncated_rate,
+        "max_itl_p95_ms": max_itl_p95_ms,
+        "max_itl_max_ms": max_itl_max_ms,
         "max_slo_drop_points": max_slo_drop_points,
         "max_output_tps_drift_pct": max_output_tps_drift_pct,
         "max_ttft_p95_drift_pct": max_ttft_p95_drift_pct,
@@ -556,7 +612,7 @@ def evaluate_gate(
         "allow_missing": allow_missing,
     }
     return {
-        "schema_version": "1.3",
+        "schema_version": "1.4",
         "baseline": {
             "path": baseline_path,
             "tag": base_run.get("tag"),
@@ -623,6 +679,8 @@ def _fmt_threshold(metric: str, threshold: Any) -> str:
         return f"drop <= {threshold:.1f}%"
     if metric in ("ttft_p95_ms", "tpot_p95_ms"):
         return f"increase <= {threshold:.1f}%"
+    if metric in ("itl_p95_ms", "itl_max_ms"):
+        return f"<= {threshold:.2f} ms"
     if metric in ("error_rate", "retry_rate", "truncated_rate"):
         return f"{threshold * 100:.2f}% max"
     if metric == "slo_attainment":
@@ -668,6 +726,10 @@ def render_markdown(result: dict[str, Any]) -> str:
         lines[-1] += f"; candidate retry rate <= {th['max_retry_rate'] * 100:.2f}%"
     if th.get("max_truncated_rate") is not None:
         lines[-1] += f"; candidate truncated rate <= {th['max_truncated_rate'] * 100:.2f}%"
+    if th.get("max_itl_p95_ms") is not None:
+        lines[-1] += f"; candidate ITL p95 <= {th['max_itl_p95_ms']:.2f} ms"
+    if th.get("max_itl_max_ms") is not None:
+        lines[-1] += f"; candidate ITL max <= {th['max_itl_max_ms']:.2f} ms"
     if th.get("max_slo_drop_points") is not None:
         lines[-1] += f"; SLO attainment drop <= {th['max_slo_drop_points']:.1f}pp"
     if th.get("max_output_tps_drift_pct") is not None:
@@ -730,6 +792,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="optional max fraction of candidate requests that retried (0-1)")
     ap.add_argument("--max-truncated-rate", type=float, default=None,
                     help="optional max fraction of candidate requests with truncated streams (0-1)")
+    ap.add_argument("--max-itl-p95-ms", type=float, default=None,
+                    help="optional max candidate inter-token latency p95 in ms")
+    ap.add_argument("--max-itl-max-ms", type=float, default=None,
+                    help="optional max candidate inter-token latency max in ms")
     ap.add_argument("--max-slo-drop-points", type=float, default=None,
                     help="optional max SLO attainment drop in percentage points (requires SLO-enabled runs)")
     ap.add_argument("--max-output-tps-drift-pct", type=float, default=15.0,
@@ -770,6 +836,8 @@ def main(argv: list[str] | None = None) -> int:
         max_error_rate=args.max_error_rate,
         max_retry_rate=args.max_retry_rate,
         max_truncated_rate=args.max_truncated_rate,
+        max_itl_p95_ms=args.max_itl_p95_ms,
+        max_itl_max_ms=args.max_itl_max_ms,
         max_slo_drop_points=args.max_slo_drop_points,
         max_output_tps_drift_pct=args.max_output_tps_drift_pct,
         max_ttft_p95_drift_pct=args.max_ttft_p95_drift_pct,

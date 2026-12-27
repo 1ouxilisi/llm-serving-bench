@@ -342,6 +342,21 @@ TPOT 是端到端均摊的每 token 耗时，无法反映流式输出中的卡�
 - 测试增至 64 项（Linux 64 passed）：新增 ITL 汇总、报告 `ITL p95 @peak` 列与 summary、`one_request` 跨轮累计 ITL、以及 `MOCK_TOKEN_MS=12` 的 mock 端到端（2 个请求 × 5 token → 8 个间隔样本）。
 - ITL 来自客户端接收时间，包含事件循环调度与本地网络抖动；一个 SSE chunk 内含多个 token 时按 chunk 计数近似，不能替代服务端逐 token 时间戳。
 
+## ITL 回归门禁：p95 / 最大间隔（v0.17.0）
+
+v0.16.0 已采集流式 token 间隔，v0.17.0 把卡顿纳入 `gate.py` 的可选绝对阈值：
+
+```bash
+python gate.py --baseline results/base.json --candidate results/cand.json \
+  --max-itl-p95-ms 80 --max-itl-max-ms 500 \
+  --out results/gate.md --json-out results/gate.json
+```
+
+- `--max-itl-p95-ms MS`（可选）：候选任一档 `itl_p95_ms` 超过阈值判失败；`--max-itl-max-ms MS`（可选）：候选任一档 `itl_max_ms` 超过阈值判失败。
+- 未启用时行为不变；启用后旧版结果或只有单 token 的负载缺少 `itl_p95_ms`/`itl_max_ms`（null）会直接判失败，detail 说明需要 bench.py v0.16+ 且每个成功请求至少 2 个输出 token。
+- 检查行、Markdown 阈值说明与 `Failures`、JSON `thresholds`/`failures` 同步输出；gate JSON schema 升至 `1.4`（bench schema 仍为 `2.13`）。
+- 测试增至 65 项（Linux 65 passed）：新增 ITL p95/max 通过、超限失败、旧结果缺字段失败及 CLI 透传；CI 回归门禁冒烟对 strict-stream mock 结果追加 `--max-itl-p95-ms 100000 --max-itl-max-ms 100000` 的兼容性检查。
+
 ## 生产验收：SLO goodput 与回归门禁（v0.3.0）
 
 ### 1) 带 SLO 的压测与 goodput
@@ -560,7 +575,7 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 ## 验证
 
 ```bash
-python3 -m pytest -q tests    # Linux/WSL: 55 passed（Windows 上 3 项 bash 测试会 skip，未实测）
+python3 -m pytest -q tests    # Linux/WSL: 65 passed（Windows 上 3 项 bash 测试会 skip，未实测）
 make gate-example             # 确定性 soak 门禁夹具：PASS（exit 0）
 MOCK=1 bash run_all.sh        # closed mock 4 个点，0 失败
 make mock-open                # open-loop mock 4 个点，0 失败，生成 results/mock-open/report.md
@@ -585,7 +600,7 @@ python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Ma
 - 多轮工具回路只回填 `tool_results` 里的固定字符串（缺省 `{"ok":true}`），不真正执行工具；工具耗时是按 `tool_delays` / `--tool-delay-ms` 加上可选 `--tool-delay-jitter-ms`（均匀 `±jitter`，按 `--seed` 与请求序号确定性派生）做的 sleep 模拟，`--tool-exec-mode` 决定同轮多调用并行取最大或串行求和，不模拟工具自身重尾/超时/失败/重试（HTTP 层瞬态重试见 v0.13.0）；`--max-tool-rounds` 达到上限时不等待工具；`--max-tool-rounds` 为总 HTTP 轮数上限（含首轮），实际轮数少于上限时说明服务端提前返回了非工具响应。`tool_call_rate` 分母为全部请求（含失败请求），`avg_tool_calls` 分母为成功请求，多轮/并行时 `avg_tool_calls` 可大于 1；`avg_rounds` 分母为成功请求，旧结果缺 `rounds` 时按 1 计。多轮时 TTFT 取第一轮首个 token、TPOT 为端到端均摊（含轮间往返），单轮超时 `--timeout` 按每轮请求计。服务端不返回 `usage` 时 token 数按 content 片段 + tool_call 片段近似。内置 `tools/mock_server.py` 每轮只返回 1 个 tool call，并行/串行多调用差异由单元测试覆盖，真实多 tool_calls 需接实际推理服务。
 - `--prompt-file` 目前按记录顺序循环回放，不按线上到达时间戳重放，也不解析真实对话中的多模态 content 数组；每个档位（并发或请求率）都会从第 0 条记录重新开始。
 - prefix caching 比较使用 `shared` prompt 验证收益；`varied` 对照用于证明无共享前缀时收益消失；真实缓存命中还取决于服务端缓存策略和请求顺序。
-- `gate.py` 只接受 `bench.py` 原始 JSON（不是 `summary.json`）；闭环按并发档、开环按目标请求率档位比较共有档位；启用 `--max-retry-rate`/`--max-truncated-rate` 时，旧版结果缺少 `retry_rate`/`truncated_rate` 会直接判失败。做门禁时基线/候选必须保持相同模型、负载模式、prompt 参数与档位配置，否则差异不可归因。
+- `gate.py` 只接受 `bench.py` 原始 JSON（不是 `summary.json`）；闭环按并发档、开环按目标请求率档位比较共有档位；启用 `--max-retry-rate`/`--max-truncated-rate` 时，旧版结果缺少 `retry_rate`/`truncated_rate` 会直接判失败；启用 `--max-itl-p95-ms`/`--max-itl-max-ms` 时，候选缺少 `itl_p95_ms`/`itl_max_ms`（旧结果或单 token 负载）也会直接判失败。做门禁时基线/候选必须保持相同模型、负载模式、prompt 参数与档位配置，否则差异不可归因。
 - 开环模式不设客户端并发上限，也不是带 ramp-up 的持续压测：目标 RPS 超出服务容量时 in-flight 会持续堆积，`avg_in_flight`/`peak_in_flight` 可用来判断是否过载；`wall_s` 包含窗口结束后的在途请求排空时间。客户端调度本身受 Python 事件循环与机器负载影响，结果用于容量/回归参考而非硬件精确基准。
 - 时间序列按请求完成时间分桶：`output_tps`/`rps` 为桶内完成请求的吞吐/请求率（按桶实际时长归一化）；长输出请求的延迟会落在完成桶而不是发起桶。稳定性统计只使用完整非空桶，末尾 `partial` 桶只展示不参与 CV/漂移；桶内样本很少时 p95 波动大，长 soak 建议桶宽 ≥ 10s。
 - 客户端 soak 指标不含 GPU 显存/温度/进程 RSS；`--metrics-url` 可补充 vLLM 服务端 Prometheus 指标（队列、KV cache、前缀缓存命中、抢占计数、服务端 token 速率）：档级汇总在 `server_metrics`，同时开启 `--bucket-seconds` 时额外输出 `server_series` 逐桶对齐。逐桶值由抓取快照时间戳近似对齐（建议 `--metrics-interval ≤ --bucket-seconds`），某桶无采样时指标为 null/n/a；指标识别依赖服务端实际暴露的指标名与 vLLM 版本（未识别时会在 `server_metrics.warnings` 中提示）。

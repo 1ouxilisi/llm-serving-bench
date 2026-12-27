@@ -601,7 +601,7 @@ def test_gate_server_side_checks():
     assert ok["passed"] is True
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
     assert {"server_prefix_cache_hit_rate", "server_kv_cache_usage_max", "server_preemptions"} <= metrics
-    assert ok["schema_version"] == "1.3"
+    assert ok["schema_version"] == "1.4"
     md = gate.render_markdown(ok)
     assert "server prefix cache hit rate" in md and "50.0%" in md
 
@@ -630,7 +630,7 @@ def test_gate_retry_and_truncated_rate_checks(tmp_path):
     cand["levels"][0].update({"retry_rate": 0.25, "truncated_rate": 0.05})
     ok = gate.evaluate_gate(base, cand, max_retry_rate=0.5, max_truncated_rate=0.1)
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.3"
+    assert ok["schema_version"] == "1.4"
     assert ok["thresholds"]["max_retry_rate"] == 0.5
     assert ok["thresholds"]["max_truncated_rate"] == 0.1
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
@@ -673,6 +673,63 @@ def test_gate_retry_and_truncated_rate_checks(tmp_path):
     saved = json.loads(out_json.read_text(encoding="utf-8"))
     assert saved["thresholds"]["max_retry_rate"] == 0.5
     assert saved["thresholds"]["max_truncated_rate"] == 0.1
+
+
+def test_gate_itl_checks(tmp_path):
+    def _with_itl(p95, mx):
+        run = _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0)])
+        run["levels"][0].update({
+            "itl_sample_count": 8, "itl_p95_ms": p95, "itl_max_ms": mx,
+        })
+        return run
+
+    base = _with_itl(5.0, 8.0)
+    cand = _with_itl(6.0, 9.0)
+    ok = gate.evaluate_gate(base, cand, max_itl_p95_ms=10.0, max_itl_max_ms=12.0)
+    assert ok["passed"] is True
+    assert ok["schema_version"] == "1.4"
+    assert ok["thresholds"]["max_itl_p95_ms"] == 10.0
+    assert ok["thresholds"]["max_itl_max_ms"] == 12.0
+    metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
+    assert {"itl_p95_ms", "itl_max_ms"} <= metrics
+    md = gate.render_markdown(ok)
+    assert "candidate ITL p95 <= 10.00 ms" in md
+    assert "candidate ITL max <= 12.00 ms" in md
+    assert "| c=1 | ITL p95 ms | 5.00 | 6.00 | +20.0% | <= 10.00 ms | PASS |" in md
+    assert "| c=1 | ITL max ms | 8.00 | 9.00 | +12.5% | <= 12.00 ms | PASS |" in md
+
+    bad = _with_itl(15.0, 20.0)
+    res = gate.evaluate_gate(base, bad, max_itl_p95_ms=10.0, max_itl_max_ms=12.0)
+    assert res["passed"] is False
+    failed = {f["metric"] for f in res["failures"]}
+    assert {"itl_p95_ms", "itl_max_ms"} <= failed
+    md_bad = gate.render_markdown(res)
+    assert "ITL p95 ms: 15.00 ms > allowed 10.00 ms" in md_bad
+    assert "ITL max ms: 20.00 ms > allowed 12.00 ms" in md_bad
+
+    legacy = _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0)])
+    missing = gate.evaluate_gate(base, legacy, max_itl_p95_ms=10.0, max_itl_max_ms=12.0)
+    assert missing["passed"] is False
+    failed = {f["metric"] for f in missing["failures"]}
+    assert {"itl_p95_ms", "itl_max_ms"} <= failed
+    assert any("candidate itl_p95_ms is missing or null" in f["detail"] for f in missing["failures"])
+    assert any("candidate itl_max_ms is missing or null" in f["detail"] for f in missing["failures"])
+
+    base_path = tmp_path / "base.json"
+    cand_path = tmp_path / "cand.json"
+    base_path.write_text(json.dumps(base), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand), encoding="utf-8")
+    out_json = tmp_path / "gate.json"
+    rc = gate.main([
+        "--baseline", str(base_path), "--candidate", str(cand_path),
+        "--max-itl-p95-ms", "10", "--max-itl-max-ms", "12",
+        "--json-out", str(out_json),
+    ])
+    assert rc == 0
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["schema_version"] == "1.4"
+    assert saved["thresholds"]["max_itl_p95_ms"] == 10.0
+    assert saved["thresholds"]["max_itl_max_ms"] == 12.0
 
 
 def test_gate_stability_checks():
