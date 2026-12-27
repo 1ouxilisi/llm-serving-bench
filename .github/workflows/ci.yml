@@ -41,6 +41,16 @@ jobs:
           PORT: "18000"
           RESULTS_DIR: results/mock-ci
 
+      - name: Run open-loop mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          LOAD_MODE: open
+          REQUEST_RATES: "4,8"
+          DURATION: "1"
+          PORT: "18001"
+          RESULTS_DIR: results/mock-ci-open
+
       - name: Run regression gate smoke test
         run: |
           python gate.py \

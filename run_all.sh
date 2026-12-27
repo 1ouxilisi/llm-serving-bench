@@ -11,6 +11,7 @@
 #   PROMPT_STYLE=words|instruct  (real vLLM defaults to instruct; mock defaults to words)
 #   WARMUP=2  COOLDOWN=0  TAG_PREFIX=""  CONTINUE_ON_ERROR=0
 #   SLO_TTFT_MS=0  SLO_TPOT_MS=0  (0 disables SLO/goodput columns)
+#   LOAD_MODE=closed|open  REQUEST_RATES="2,4,8"  DURATION=5  ARRIVAL_PROCESS=constant|poisson
 #   GATE_BASELINE=/path/base.json  GATE_CANDIDATE=/path/cand.json (optional regression gate)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -33,8 +34,17 @@ MOCK_PREFILL_MS="${MOCK_PREFILL_MS:-30}"
 MOCK_TOKEN_MS="${MOCK_TOKEN_MS:-2}"
 SLO_TTFT_MS="${SLO_TTFT_MS:-0}"
 SLO_TPOT_MS="${SLO_TPOT_MS:-0}"
+LOAD_MODE="${LOAD_MODE:-closed}"
+REQUEST_RATES="${REQUEST_RATES:-2,4,8}"
+DURATION="${DURATION:-5}"
+ARRIVAL_PROCESS="${ARRIVAL_PROCESS:-constant}"
 GATE_BASELINE="${GATE_BASELINE:-}"
 GATE_CANDIDATE="${GATE_CANDIDATE:-}"
+
+case "$LOAD_MODE" in
+  closed|open) ;;
+  *) echo "LOAD_MODE must be closed or open" >&2; exit 2 ;;
+esac
 
 if [[ "$MODE" == "mock" ]]; then
   MODEL="${MODEL:-mock}"
@@ -129,13 +139,21 @@ for tp in $TPS; do
       GPUS="$(gpus_for "$tp")" bash ./serve.sh --tp "$tp" --cache "$cache" --port "$PORT" --model "$MODEL" --name "$name"
     fi
 
-    set +e
-    python3 bench.py --base-url "http://${HOST}:${PORT}" --model "$MODEL" \
-      --concurrency "$CONCURRENCY" --num-prompts "$NUM_PROMPTS" \
-      --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" \
-      --warmup "$WARMUP" --cooldown "$COOLDOWN" --prompt-mode "$PROMPT_MODE" \
-      --prompt-style "$PROMPT_STYLE" --slo-ttft-ms "$SLO_TTFT_MS" --slo-tpot-ms "$SLO_TPOT_MS" \
+    bench_args=(
+      --base-url "http://${HOST}:${PORT}" --model "$MODEL"
+      --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS"
+      --warmup "$WARMUP" --cooldown "$COOLDOWN" --prompt-mode "$PROMPT_MODE"
+      --prompt-style "$PROMPT_STYLE" --slo-ttft-ms "$SLO_TTFT_MS" --slo-tpot-ms "$SLO_TPOT_MS"
       --tag "$tag" --out "$out"
+    )
+    if [[ "$LOAD_MODE" == "open" ]]; then
+      bench_args+=(--load-mode open --request-rate "$REQUEST_RATES" --duration "$DURATION" --arrival-process "$ARRIVAL_PROCESS")
+    else
+      bench_args+=(--concurrency "$CONCURRENCY" --num-prompts "$NUM_PROMPTS")
+    fi
+
+    set +e
+    python3 bench.py "${bench_args[@]}"
     rc=$?
     set -e
 

@@ -1,4 +1,4 @@
-.PHONY: install test mock dry-run gate
+.PHONY: install test mock mock-open dry-run gate
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -8,6 +8,9 @@ test:
 
 mock:
 	MOCK=1 bash run_all.sh
+
+mock-open:
+	MOCK=1 LOAD_MODE=open REQUEST_RATES="4,8" DURATION=1 RESULTS_DIR=results/mock-open PORT=18010 bash run_all.sh
 
 dry-run:
 	bash serve.sh --tp 4 --cache on --dry-run
