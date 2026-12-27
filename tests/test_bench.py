@@ -770,7 +770,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.9"
+        assert data["schema_version"] == "2.10"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -1013,7 +1013,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.9"
+        assert data["schema_version"] == "2.10"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -1069,7 +1069,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.9"
+        assert data["schema_version"] == "2.10"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -1123,7 +1123,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.9"
+        assert data["schema_version"] == "2.10"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
@@ -1209,7 +1209,7 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.9"
+        assert data["schema_version"] == "2.10"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "tool_replay_sample.jsonl"
@@ -1313,6 +1313,20 @@ def test_tool_round_wait_helper_and_delay_summary():
     assert bench._tool_round_wait_ms({0: {"name": "unknown"}}, {"a": 50}, 25) == 25.0
     assert bench._tool_round_wait_ms(calls, None, 15) == 15.0
     assert bench._tool_round_wait_ms({}, {"a": 10}, 5) == 0.0
+    assert bench._tool_round_wait_ms(calls, {"a": 50, "b": 120}, 0, exec_mode="sequential") == 170.0
+    assert bench._tool_round_wait_ms({0: {"name": "a"}}, {"a": 50}, 0, exec_mode="sequential") == 50.0
+    with pytest.raises(ValueError):
+        bench._tool_round_wait_ms(calls, {}, 10, exec_mode="bogus")
+    j1 = bench._tool_round_wait_ms(calls, {"a": 100, "b": 100}, 0,
+                                   jitter_ms=20, rng=random.Random(7))
+    j2 = bench._tool_round_wait_ms(calls, {"a": 100, "b": 100}, 0,
+                                   jitter_ms=20, rng=random.Random(7))
+    assert j1 == j2 and 80.0 <= j1 <= 120.0
+    j3 = bench._tool_round_wait_ms(calls, {"a": 100, "b": 100}, 0,
+                                   jitter_ms=20, rng=random.Random(11))
+    assert 80.0 <= j3 <= 120.0 and j1 != j3
+    assert bench._tool_round_wait_ms({0: {"name": "a"}}, {"a": 0}, 0,
+                                     jitter_ms=20, rng=random.Random(3)) >= 0.0
 
     def _ok(wait: float, model_lat: float, model_tpot: float) -> dict:
         return {"ok": True, "ttft_ms": 100.0, "tpot_ms": 2.0, "latency_ms": wait + model_lat,
@@ -1385,6 +1399,8 @@ def test_report_rounds_column_for_tool_loop():
 def test_report_tool_wait_column_and_delay_metadata():
     run = _fake_run("delay_tp1_cache_on", [_level(1, 100.0, 200.0)])
     run["tool_delay_ms"] = 10.0
+    run["tool_delay_jitter_ms"] = 5.0
+    run["tool_exec_mode"] = "sequential"
     run["levels"][0].update({"tool_call_requests": 8, "tool_call_rate": 1.0, "avg_tool_calls": 1.0,
                              "tool_loop_requests": 8, "avg_rounds": 2.0, "avg_tool_wait_ms": 55.0,
                              "avg_model_latency_ms": 200.0})
@@ -1394,6 +1410,8 @@ def test_report_tool_wait_column_and_delay_metadata():
     row = [ln for ln in report.splitlines() if ln.startswith("| delay_tp1_cache_on |")][0]
     assert row.endswith("| 100.0% | 2.00 | 55.0 ms |")
     assert summary["runs"][0]["tool_delay_ms"] == 10.0
+    assert summary["runs"][0]["tool_delay_jitter_ms"] == 5.0
+    assert summary["runs"][0]["tool_exec_mode"] == "sequential"
     assert summary["runs"][0]["peak"]["avg_tool_wait_ms"] == 55.0
     plain = _fake_run("plain_tp1_cache_on", [_level(1, 100.0, 200.0)])
     plain_report, _ = analyze.build_report([plain])
@@ -1424,7 +1442,7 @@ def test_end_to_end_mock_tool_delay_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.9"
+        assert data["schema_version"] == "2.10"
         assert data["max_tool_rounds"] == 2 and data["tool_delay_ms"] == 10.0
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["tool_records"] == 2
@@ -1458,6 +1476,54 @@ def test_end_to_end_mock_tool_delay_replay(tmp_path):
             server.kill()
 
 
+def test_end_to_end_mock_tool_delay_jitter_sequential(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "0"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "tool_delay_jitter.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--prompt-file", str(ROOT / "examples" / "tool_loop_delay_sample.jsonl"),
+             "--max-tool-rounds", "2", "--tool-delay-jitter-ms", "5",
+             "--tool-exec-mode", "sequential", "--seed", "42",
+             "--concurrency", "1", "--num-prompts", "4", "--output-tokens", "16",
+             "--warmup", "0", "--tag", "mock_tool_jitter_tp1_cache_on", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.10"
+        assert data["tool_delay_jitter_ms"] == 5.0
+        assert data["tool_exec_mode"] == "sequential"
+        assert data["tool_delay_ms"] is None
+        level = data["levels"][0]
+        assert level["ok"] == 4 and level["fail"] == 0
+        expected = []
+        for i in range(4):
+            rng = random.Random(42 * 1_000_003 + i * 7919 + 17)
+            expected.append(bench._tool_round_wait_ms(
+                {0: {"name": "x"}}, {"x": [80, 30][i % 2]}, 0,
+                jitter_ms=5, rng=rng, exec_mode="sequential"))
+        assert level["avg_tool_wait_ms"] == round(sum(round(w, 1) for w in expected) / 4, 1)
+        assert 25.0 <= level["avg_tool_wait_ms"] <= 85.0
+        assert level["avg_model_latency_ms"] > 0
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
 def test_end_to_end_mock_tool_loop_replay(tmp_path):
     port = _free_port()
     env = os.environ.copy()
@@ -1482,7 +1548,7 @@ def test_end_to_end_mock_tool_loop_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.9"
+        assert data["schema_version"] == "2.10"
         assert data["max_tool_rounds"] == 3
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["multi_turn_records"] == 1
