@@ -179,6 +179,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "metrics_interval": r.get("metrics_interval"),
             "max_tool_rounds": r.get("max_tool_rounds"),
             "tool_delay_ms": r.get("tool_delay_ms"),
+            "tool_delay_jitter_ms": r.get("tool_delay_jitter_ms"),
+            "tool_exec_mode": r.get("tool_exec_mode"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
             "peak": peak,
