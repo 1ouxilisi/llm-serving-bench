@@ -13,6 +13,8 @@
 #   SLO_TTFT_MS=0  SLO_TPOT_MS=0  (0 disables SLO/goodput columns)
 #   PROMPT_FILE=examples/replay_sample.jsonl  (optional JSONL workload replay; overrides synthetic prompts)
 #   LOAD_MODE=closed|open  REQUEST_RATES="2,4,8"  DURATION=5  ARRIVAL_PROCESS=constant|poisson
+#   SOAK_SECONDS=0  (closed mode: if > 0, run each concurrency level for this many seconds instead of NUM_PROMPTS)
+#   BUCKET_SECONDS=0  (if > 0, emit per-bucket series + stability stats; works in closed and open modes)
 #   GATE_BASELINE=/path/base.json  GATE_CANDIDATE=/path/cand.json (optional regression gate)
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -40,6 +42,8 @@ REQUEST_RATES="${REQUEST_RATES:-2,4,8}"
 DURATION="${DURATION:-5}"
 ARRIVAL_PROCESS="${ARRIVAL_PROCESS:-constant}"
 PROMPT_FILE="${PROMPT_FILE:-}"
+SOAK_SECONDS="${SOAK_SECONDS:-0}"
+BUCKET_SECONDS="${BUCKET_SECONDS:-0}"
 GATE_BASELINE="${GATE_BASELINE:-}"
 GATE_CANDIDATE="${GATE_CANDIDATE:-}"
 
@@ -151,8 +155,13 @@ for tp in $TPS; do
     if [[ -n "$PROMPT_FILE" ]]; then
       bench_args+=(--prompt-file "$PROMPT_FILE")
     fi
+    if [[ "$BUCKET_SECONDS" != "0" ]]; then
+      bench_args+=(--bucket-seconds "$BUCKET_SECONDS")
+    fi
     if [[ "$LOAD_MODE" == "open" ]]; then
       bench_args+=(--load-mode open --request-rate "$REQUEST_RATES" --duration "$DURATION" --arrival-process "$ARRIVAL_PROCESS")
+    elif [[ "$SOAK_SECONDS" != "0" ]]; then
+      bench_args+=(--concurrency "$CONCURRENCY" --soak-seconds "$SOAK_SECONDS")
     else
       bench_args+=(--concurrency "$CONCURRENCY" --num-prompts "$NUM_PROMPTS")
     fi

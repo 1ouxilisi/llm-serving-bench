@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 闭环持续压测：`--soak-seconds N` 让每个 `--concurrency` 档位持续运行 N 秒（替代 `--num-prompts`，到期停止发新请求并排空在途请求），档位输出 `soak=true`、`duration_s`、`target_concurrency`；`load_mode` 仍为 `closed`。
+- `--bucket-seconds B`（closed/open 通用）：按请求完成时间分桶，输出 `series`（每桶 `start_s`/`end_s`/`duration_s`/`partial`/`n`/`ok`/`fail`/`error_rate`/`output_tps`/`rps`/`ttft_p95_ms`/`tpot_p95_ms`/`latency_p95_ms`/可选 `slo_attainment`）与 `stability`（`mean_output_tps`、`output_tps_cv_pct`、`output_tps_drift_pct`、`ttft_p95_drift_pct`、`max_error_rate`、`slo_attainment_min` 等）；末尾未满桶按实际宽度归一化、标记 `partial` 并从 CV/漂移中排除。schema 升至 `2.4`，旧结果保持兼容。
+- `analyze.py`：存在系列数据时追加第 6 节 `Time-series stability (soak)`（稳定性汇总 + 每桶明细，超过 60 桶时明细省略但完整系列进入 `summary.json` 的 `time_series`）；summary runs 增加 `soak_seconds`、`bucket_seconds`。
+- `run_all.sh` 支持 `SOAK_SECONDS` / `BUCKET_SECONDS`；Makefile 新增 `make mock-soak`；CI 新增 closed-loop soak mock 冒烟步骤。
+- 测试增至 28 项（Linux 28 passed）：新增时间序列分桶/漂移/部分桶、报告第 6 节与 summary、closed soak mock 端到端（含分桶与报告校验），open mock 端到端增加分桶断言。
+
 ## v0.5.0 — 2026-12-27
 
 ### Added

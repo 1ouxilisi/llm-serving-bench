@@ -60,6 +60,18 @@ jobs:
           PORT: "18002"
           RESULTS_DIR: results/mock-ci-replay
 
+      - name: Run closed-loop soak mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          CONCURRENCY: "1,2"
+          SOAK_SECONDS: "1"
+          BUCKET_SECONDS: "0.5"
+          MOCK_PREFILL_MS: "10"
+          MOCK_TOKEN_MS: "1"
+          PORT: "18003"
+          RESULTS_DIR: results/mock-ci-soak
+
       - name: Run regression gate smoke test
         run: |
           python gate.py \

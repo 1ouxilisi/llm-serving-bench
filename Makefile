@@ -1,4 +1,4 @@
-.PHONY: install test mock mock-open mock-replay dry-run gate
+.PHONY: install test mock mock-open mock-replay mock-soak dry-run gate
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -14,6 +14,9 @@ mock-open:
 
 mock-replay:
 	MOCK=1 PROMPT_FILE=examples/replay_sample.jsonl NUM_PROMPTS=4 RESULTS_DIR=results/mock-replay PORT=18011 bash run_all.sh
+
+mock-soak:
+	MOCK=1 CONCURRENCY="1,2" SOAK_SECONDS=1 BUCKET_SECONDS=0.5 MOCK_PREFILL_MS=10 MOCK_TOKEN_MS=1 RESULTS_DIR=results/mock-soak PORT=18012 bash run_all.sh
 
 dry-run:
 	bash serve.sh --tp 4 --cache on --dry-run
