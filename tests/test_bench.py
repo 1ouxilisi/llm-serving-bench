@@ -914,7 +914,7 @@ def test_gate_missing_concurrency_and_cli(tmp_path):
 def test_report_tables_and_cache_delta():
     runs = [
         _fake_run("tp1_cache_off", [_level(1, 100.0, 400.0), _level(4, 300.0, 900.0)]),
-        _fake_run("tp1_cache_on", [_level(1, 100.0, 400.0), _level(4, 300.0, 900.0)]),
+        _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0), _level(4, 320.0, 500.0)]),
         _fake_run("tp2_cache_on", [_level(1, 150.0, 220.0), _level(4, 500.0, 520.0)]),
     ]
     report, summary = analyze.build_report(runs)
