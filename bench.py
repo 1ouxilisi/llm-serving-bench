@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""llm-serving-bench v2 -- streaming load tester for OpenAI-compatible servers.
+
+Measures per concurrency level:
+  TTFT p50/p90/p95/p99 (ms), TPOT p50/p95/p99 (ms/token),
+  output tok/s, req/s, latency p50/p95/p99, failure rate.
+
+Usage:
+  python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+      --concurrency 1,4,16,64 --num-prompts 32 --input-tokens 512 --output-tokens 256 \
+      --tag tp1_cache_on --out results/tp1_cache_on.json
+
+Notes:
+  * --input-tokens is an approximation (1 English word ~= 1.3 tokens on most tokenizers).
+  * Actual completion tokens come from the server usage block when present; otherwise
+    streamed content chunks are counted (documented per request as token_source).
+  * Prompt mode "shared" reuses one prompt for prefix-cache tests; "varied" gives each
+    request a distinct prompt to reduce cache effects.
+  * Prompt style "words" is the legacy random word list; "instruct" builds a realistic
+    technical context + question so instruction-tuned models actually produce long replies.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import platform as platform_mod
+import random
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+
+SCHEMA_VERSION = "2.0"
+WORDS = (
+    "system model token tensor router cache batch request latency throughput prompt "
+    "context window kernel memory pipeline schedule inference paragraph answer evidence "
+    "metric baseline experiment result number table server stream client timeout queue"
+).split()
+
+CONTEXT_SENTENCES = (
+    "Modern large language model serving must balance throughput, latency, and GPU memory.",
+    "A continuous batching scheduler admits new requests as soon as an earlier sequence finishes.",
+    "Prefix caching stores reusable key value blocks so a shared prompt avoids recomputation.",
+    "Tensor parallelism splits each layer across multiple GPUs and adds communication overhead.",
+    "Streaming responses expose the first token early even when the full answer takes longer.",
+    "A load test should report tail latency, completion throughput, and error rate together.",
+    "Long prompts affect prefill time while long outputs affect inter token latency.",
+    "Memory pressure can force preemption or smaller batches and hurt tail latency under load.",
+    "Warmup requests usually load the model and compile kernels before measurements begin.",
+    "Reproducible benchmarks pin the model, tokenizer, sampling settings, and prompt set.",
+)
+
+QUESTIONS = (
+    "Explain how prefix caching reduces redundant computation in LLM inference.",
+    "Compare tensor parallelism and data parallelism for serving large models.",
+    "Describe what happens inside a server during the prefill and decode phases.",
+    "Why do p95 tail latency and throughput need to be measured together?",
+)
+
+
+def make_prompt(
+    n_tokens: int,
+    *,
+    seed: int = 1234,
+    request_index: int = 0,
+    mode: str = "shared",
+    style: str = "words",
+) -> str:
+    """Build an approximate n-token prompt (1 English word ~= 1.3 tokens)."""
+    n_words = max(1, int(round(n_tokens / 1.3)))
+    rnd = random.Random(seed if mode == "shared" else seed * 1_000_003 + request_index)
+    if style == "instruct":
+        question = QUESTIONS[0] if mode == "shared" else QUESTIONS[request_index % len(QUESTIONS)]
+        footer = "Write a detailed technical explanation in about 60 English words."
+        header = f"Question: {question}"
+        budget = max(8, n_words - len(header.split()) - len(footer.split()))
+        context_words: list[str] = []
+        offset = 0 if mode == "shared" else rnd.randrange(len(CONTEXT_SENTENCES))
+        idx = offset
+        while len(context_words) < budget:
+            context_words.extend(CONTEXT_SENTENCES[idx % len(CONTEXT_SENTENCES)].split())
+            idx += 1
+        context = " ".join(context_words[:budget])
+        return f"{header}\n\nContext: {context}\n\n{footer}"
+    return " ".join(rnd.choice(WORDS) for _ in range(n_words))
+
+
+def percentile(xs: list[float], p: float) -> float:
+    """Nearest-rank percentile; returns 0.0 for an empty sample."""
+    if not xs:
+        return 0.0
+    if p <= 0:
+        return float(sorted(xs)[0])
+    if p >= 100:
+        return float(sorted(xs)[-1])
+    ordered = sorted(xs)
+    rank = max(1, math.ceil((p / 100.0) * len(ordered)))
+    return float(ordered[min(rank - 1, len(ordered) - 1)])
+
+
+def chat_completions_url(base_url: str) -> str:
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
+
+
+async def one_request(
+    session: aiohttp.ClientSession,
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    timeout_s: float,
+    api_key: str = "",
+) -> dict[str, Any]:
+    url = chat_completions_url(base_url)
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    t0 = time.perf_counter()
+    ttft: float | None = None
+    n_chunks = 0
+    usage_tokens: int | None = None
+    usage_prompt_tokens: int | None = None
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_s, sock_connect=min(15.0, timeout_s))
+        async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
+            if resp.status != 200:
+                body = (await resp.text())[:300]
+                return {
+                    "ok": False,
+                    "err": f"HTTP {resp.status}: {body}",
+                    "latency_ms": (time.perf_counter() - t0) * 1000.0,
+                }
+            async for raw in resp.content:
+                line = raw.decode("utf-8", "ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                usage = obj.get("usage") or {}
+                if usage.get("completion_tokens") is not None:
+                    usage_tokens = int(usage["completion_tokens"])
+                if usage.get("prompt_tokens") is not None:
+                    usage_prompt_tokens = int(usage["prompt_tokens"])
+                for ch in obj.get("choices") or []:
+                    delta = ch.get("delta") or {}
+                    content = delta.get("content")
+                    if content:
+                        if ttft is None:
+                            ttft = time.perf_counter() - t0
+                        n_chunks += 1
+        total = time.perf_counter() - t0
+        if ttft is None:
+            return {
+                "ok": False,
+                "err": "no content streamed",
+                "latency_ms": total * 1000.0,
+            }
+        toks = usage_tokens if usage_tokens is not None else n_chunks
+        token_source = "usage" if usage_tokens is not None else "chunks"
+        tpot = (total - ttft) / max(1, toks - 1) if toks > 1 else 0.0
+        return {
+            "ok": True,
+            "ttft_ms": ttft * 1000.0,
+            "tpot_ms": tpot * 1000.0,
+            "latency_ms": total * 1000.0,
+            "tokens": toks,
+            "prompt_tokens": usage_prompt_tokens,
+            "token_source": token_source,
+        }
+    except Exception as exc:  # noqa: BLE001 - collect per-request failure, do not abort the level
+        return {
+            "ok": False,
+            "err": f"{type(exc).__name__}: {exc}",
+            "latency_ms": (time.perf_counter() - t0) * 1000.0,
+        }
+
+
+def summarize_level(
+    concurrency: int,
+    results: list[dict[str, Any]],
+    wall_s: float,
+    output_tokens_requested: int,
+) -> dict[str, Any]:
+    ok = [r for r in results if r.get("ok")]
+    fails = [r for r in results if not r.get("ok")]
+    ttfts = [r["ttft_ms"] for r in ok]
+    tpots = [r["tpot_ms"] for r in ok]
+    lats = [r["latency_ms"] for r in ok]
+    toks = sum(int(r.get("tokens", 0)) for r in ok)
+    prompt_tokens = [r["prompt_tokens"] for r in ok if r.get("prompt_tokens") is not None]
+    n = len(results)
+    return {
+        "concurrency": concurrency,
+        "n": n,
+        "ok": len(ok),
+        "fail": len(fails),
+        "error_rate": round(len(fails) / n, 4) if n else 0.0,
+        "errors_sample": [str(f.get("err"))[:300] for f in fails[:3]],
+        "wall_s": round(wall_s, 3),
+        "ttft_p50_ms": round(percentile(ttfts, 50), 1),
+        "ttft_p90_ms": round(percentile(ttfts, 90), 1),
+        "ttft_p95_ms": round(percentile(ttfts, 95), 1),
+        "ttft_p99_ms": round(percentile(ttfts, 99), 1),
+        "tpot_p50_ms": round(percentile(tpots, 50), 2),
+        "tpot_p95_ms": round(percentile(tpots, 95), 2),
+        "tpot_p99_ms": round(percentile(tpots, 99), 2),
+        "latency_p50_ms": round(percentile(lats, 50), 1),
+        "latency_p95_ms": round(percentile(lats, 95), 1),
+        "latency_p99_ms": round(percentile(lats, 99), 1),
+        "output_tps": round(toks / wall_s, 1) if wall_s > 0 else 0.0,
+        "rps": round(len(ok) / wall_s, 2) if wall_s > 0 else 0.0,
+        "avg_output_tokens": round(toks / len(ok), 1) if ok else 0.0,
+        "requested_output_tokens": output_tokens_requested,
+        "avg_prompt_tokens_server": round(sum(prompt_tokens) / len(prompt_tokens), 1) if prompt_tokens else None,
+    }
+
+
+async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any]:
+    sem = asyncio.Semaphore(concurrency)
+    connector = aiohttp.TCPConnector(limit=0)
+    results: list[dict[str, Any]] = []
+
+    async with aiohttp.ClientSession(connector=connector) as session:
+        async def worker(i: int) -> None:
+            prompt = make_prompt(
+                args.input_tokens,
+                seed=args.seed,
+                request_index=i,
+                mode=args.prompt_mode,
+                style=args.prompt_style,
+            )
+            async with sem:
+                r = await one_request(
+                    session,
+                    args.base_url,
+                    args.model,
+                    prompt,
+                    args.output_tokens,
+                    args.timeout,
+                    args.api_key,
+                )
+                results.append(r)
+
+        t0 = time.perf_counter()
+        await asyncio.gather(*(worker(i) for i in range(args.num_prompts)))
+        wall = time.perf_counter() - t0
+
+    return summarize_level(concurrency, results, wall, args.output_tokens)
+
+
+def parse_concurrency(raw: str) -> list[int]:
+    values = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        value = int(part)
+        if value <= 0:
+            raise argparse.ArgumentTypeError("concurrency values must be > 0")
+        values.append(value)
+    if not values:
+        raise argparse.ArgumentTypeError("--concurrency needs at least one value")
+    return values
+
+
+def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+async def run(args: argparse.Namespace) -> int:
+    args.concurrency_values = parse_concurrency(args.concurrency)
+
+    if args.warmup > 0:
+        prompt = make_prompt(64, seed=args.seed, mode="shared", style=args.prompt_style)
+        async with aiohttp.ClientSession() as session:
+            for _ in range(args.warmup):
+                await one_request(
+                    session, args.base_url, args.model, prompt, 16, args.timeout, args.api_key
+                )
+
+    out: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "tag": args.tag,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "model": args.model,
+        "base_url": args.base_url,
+        "prompt_mode": args.prompt_mode,
+        "prompt_style": args.prompt_style,
+        "input_tokens_approx": args.input_tokens,
+        "output_tokens": args.output_tokens,
+        "num_prompts": args.num_prompts,
+        "seed": args.seed,
+        "warmup": args.warmup,
+        "client": {
+            "python": platform_mod.python_version(),
+            "platform": platform_mod.platform(),
+            "aiohttp": aiohttp.__version__,
+        },
+        "levels": [],
+    }
+
+    total_ok = 0
+    for idx, concurrency in enumerate(args.concurrency_values):
+        if idx > 0 and args.cooldown > 0:
+            await asyncio.sleep(args.cooldown)
+        level = await run_level(args, concurrency)
+        out["levels"].append(level)
+        total_ok += level["ok"]
+        print(
+            f"[{args.tag}] c={concurrency:<3} tps={level['output_tps']:<8} rps={level['rps']:<6} "
+            f"ttft_p50={level['ttft_p50_ms']:<7} ttft_p95={level['ttft_p95_ms']:<8} "
+            f"ttft_p99={level['ttft_p99_ms']:<8} tpot={level['tpot_p50_ms']:<6} "
+            f"ok={level['ok']}/{level['n']} fail={level['fail']}",
+            flush=True,
+        )
+
+    if args.out:
+        write_json_atomic(Path(args.out), out)
+        print(f"saved -> {args.out}")
+    if total_ok == 0:
+        print("all requests failed; see errors_sample in the output", file=sys.stderr)
+        return 1
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Streaming load tester for OpenAI-compatible LLM servers")
+    ap.add_argument("--base-url", default="http://127.0.0.1:8000")
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY", ""))
+    ap.add_argument("--concurrency", default="1,4,16,64")
+    ap.add_argument("--num-prompts", type=int, default=32)
+    ap.add_argument("--input-tokens", type=int, default=512)
+    ap.add_argument("--output-tokens", type=int, default=256)
+    ap.add_argument("--timeout", type=float, default=600.0)
+    ap.add_argument("--warmup", type=int, default=2)
+    ap.add_argument("--cooldown", type=float, default=0.0)
+    ap.add_argument("--prompt-mode", choices=("shared", "varied"), default="shared")
+    ap.add_argument("--prompt-style", choices=("words", "instruct"), default="words")
+    ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--tag", default="run")
+    ap.add_argument("--out", default="")
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if args.num_prompts <= 0 or args.input_tokens <= 0 or args.output_tokens <= 0:
+        raise SystemExit("--num-prompts, --input-tokens, --output-tokens must be > 0")
+    if args.timeout <= 0:
+        raise SystemExit("--timeout must be > 0")
+    return asyncio.run(run(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
