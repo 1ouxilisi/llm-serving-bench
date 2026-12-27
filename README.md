@@ -4,18 +4,18 @@
 [![License: MIT](https://img.shields.io/github/license/1ouxilisi/llm-serving-bench)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
-面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，支持**闭环并发**、**开环到达率**、**持续压测（soak）与时间序列稳定性分桶**，可用 **JSONL 自定义流量回放（单轮/多轮对话）**，并比较 **TP scaling × prefix caching × 并发/请求率曲线**；支持 **SLO goodput**、**vLLM Prometheus 服务端指标采样（档级汇总 + 逐桶对齐）** 与 **基线回归 + 稳定性 + 服务端门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、目标 RPS 下能不能达标、真实流量下的延迟如何、长时间跑会不会退化、这次改动有没有退化、服务端 KV cache / 队列 / 前缀缓存命中如何、每个时间桶里服务端 token 速率和队列怎么变”。
+面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，支持**闭环并发**、**开环到达率**、**持续压测（soak）与时间序列稳定性分桶**，可用 **JSONL 自定义流量回放（单轮/多轮对话、可选 tools 工具调用）**，并比较 **TP scaling × prefix caching × 并发/请求率曲线**；支持 **SLO goodput**、**vLLM Prometheus 服务端指标采样（档级汇总 + 逐桶对齐）** 与 **基线回归 + 稳定性 + 服务端门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、目标 RPS 下能不能达标、真实流量下的延迟如何、长时间跑会不会退化、这次改动有没有退化、服务端 KV cache / 队列 / 前缀缓存命中如何、每个时间桶里服务端 token 速率和队列怎么变、工具调用负载下响应是否正常返回 tool_calls”。
 
-当前版本：**v0.8.0**（2026-12-27）。在 v0.7.0 的档级服务端指标与 soak 稳定性门禁基础上，新增**服务端指标逐桶对齐**（`--metrics-url` + `--bucket-seconds` 时输出 `server_series`，与客户端请求分桶同宽）和**可选服务端门禁**（前缀缓存命中率下限、峰值 KV cache 上限、抢占计数上限），gate schema 升至 1.2，bench schema 升至 2.6。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+当前版本：**v0.9.0**（2026-12-27）。在 v0.8.0 的逐桶服务端指标与可选服务端门禁基础上，新增**工具调用（tool / function calling）回放**：JSONL 记录可带 `tools` / `tool_choice`，压测客户端解析流式 `delta.tool_calls`（首个 tool_call 片段即计 TTFT），每档汇总 `tool_call_requests`、`tool_call_rate`、`avg_tool_calls`，报告中追加 `tool calls @peak` 列，bench schema 升至 2.7，gate schema 仍为 1.2。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
 
 ## 核心结论（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct）
 
 - **CUDA Graph 不能省**：vLLM 默认 CUDA Graph 峰值 **254.9 output tok/s**，`--enforce-eager` 只有 **45.5 tok/s**（约 1/5），eager 只适合排障。
 - **Prefix caching 主要改善并发 TTFT**：267-token 共享前缀下，c=2 的 TTFT p95 从 **122.8 ms → 87.1 ms（-29.1%）**；峰值吞吐 571.0 vs 582.2 tok/s 的 -1.9% 属于短测试波动。
-- **Prompt 不共享前缀时，缓存收益消失（varied 对照）**：每个请求使用不同 prompt 时，cache on vs off 的 TTFT p95 为 c=1 -0.5%、c=2 +36.2%、c=4 -2.7%，没有一致收益；峰值 output tok/s 442.5 vs 483.2（-8.4%，短测试与缓存查表开销波动）。这验证了缓存收益来自共享前缀，而不是开启缓存本身就能加速。结果：`results\\local_tp1_cache_varied\\`。
+- **Prompt 不共享前缀时，缓存收益消失（varied 对照）**：每个请求使用不同 prompt 时，cache on vs off 的 TTFT p95 为 c=1 -0.5%、c=2 +36.2%、c=4 -2.7%，没有一致收益；峰值 output tok/s 442.5 vs 483.2（-8.4%，短测试与缓存查表开销波动）。这验证了缓存收益来自共享前缀，而不是开启缓存本身就能加速。结果：`results\local_tp1_cache_varied\`。
 - **跨引擎不要直接比聚合 tok/s**：同一 instruct prompt 下，vLLM 峰值 571.0 tok/s @c=4（单流 142.8 tok/s）、TTFT p95 78.6 ms；Ollama 峰值 274.2 tok/s @c=2（单流 137.1 tok/s）、TTFT p95 121.6 ms。但 Ollama 受 EOS 影响平均只输出 23 token，vLLM 输出满 64 token。
 - **适用场景**：推理服务部署验收、引擎/参数 A/B、上线前容量与并发规划、真实/多轮流量回放、改配置后的回归对比。
-- **不适用场景**：安全攻击/压垮服务、模型回答质量评测、embeddings/rerank、tool/function calling 与带外部工具的多轮 Agent 编排。
+- **不适用场景**：安全攻击/压垮服务、模型回答质量评测、embeddings/rerank、执行工具与多轮 Agent 编排（只回放带 `tools` 的单次请求并统计返回的 `tool_calls`，不执行工具、不回传工具结果）。
 
 ## 快速验证（CPU，无需 GPU/Docker）
 
@@ -42,8 +42,18 @@ make mock-open
 ```bash
 make mock-replay
 # 等价于：MOCK=1 PROMPT_FILE=examples/replay_sample.jsonl NUM_PROMPTS=4 RESULTS_DIR=results/mock-replay PORT=18011 bash run_all.sh
+```
+
+工具调用回放 mock 冒烟：
+
+```bash
+make mock-tools
+# 等价于：MOCK=1 PROMPT_FILE=examples/tool_replay_sample.jsonl NUM_PROMPTS=4 RESULTS_DIR=results/mock-tools PORT=18013 bash run_all.sh
+```
 
 持续压测 + 时间序列 mock 冒烟：
+
+```bash
 make mock-soak
 # 等价于：MOCK=1 CONCURRENCY="1,2" SOAK_SECONDS=1 BUCKET_SECONDS=0.5 MOCK_PREFILL_MS=10 MOCK_TOKEN_MS=1 METRICS_URL=http://127.0.0.1:18012/metrics METRICS_INTERVAL=0.1 RESULTS_DIR=results/mock-soak PORT=18012 bash run_all.sh
 ```
@@ -156,7 +166,28 @@ python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruc
 - 可选 `max_tokens`（正整数）按记录覆盖 `--output-tokens`；可选 `id` 仅作追溯。请求按记录顺序循环：第 i 个请求取 `records[i % len(records)]`，闭环与开环一致。
 - 启动时校验每一行（非法 JSON、空 messages、非字符串 content、非正 max_tokens 等直接报错并带行号）；输出 JSON 的 `prompt_mode="dataset"`，并写入 `prompt_file` 元数据：`name`、`sha256`、`records`、`multi_turn_records`、`max_tokens_overrides`。schema 升至 `2.3`，旧结果保持兼容。
 - `run_all.sh` 设置 `PROMPT_FILE=examples/replay_sample.jsonl` 即可在整个 TP × cache 矩阵中复用同一数据集；`analyze.py` 运行汇总表的 prompt 列会显示 `dataset(N rec, M multi-turn)`，`summary.json` 保留 `prompt_file`。
-- 数据集只包含 `messages` 请求体，不发送 tools / function calling 字段；`--input-tokens` 与 `--prompt-style` 在 dataset 模式下不参与构造请求（仅保留在 JSON 元数据中）。
+- 数据集只包含 `messages` 请求体（以及可选的 `tools` / `tool_choice`，见下节），不发送旧版 `functions` / `function_call` 字段；`--input-tokens` 与 `--prompt-style` 在 dataset 模式下不参与构造请求（仅保留在 JSON 元数据中）。
+
+## 工具调用（tool / function calling）回放（v0.9.0）
+
+Agent 类负载的响应是 `delta.tool_calls` 而不是 `delta.content`。v0.9.0 让 JSONL 回放支持记录级 `tools` / `tool_choice`，并把这些响应当作正常成功请求计时与统计：
+
+```bash
+python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+  --prompt-file examples/tool_replay_sample.jsonl \
+  --concurrency 1,4,16 --num-prompts 32 --prompt-style instruct \
+  --tag tools_tp1_cache_on --out results/tools_tp1_cache_on.json
+```
+
+```jsonl
+{"id": "tool-1", "prompt": "Use the weather tool to check the forecast for Kunming.", "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Get current weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}], "tool_choice": "auto"}
+{"id": "tool-2", "messages": [{"role": "user", "content": "Where is order A123?"}], "tools": [{"type": "function", "function": {"name": "lookup_order", "parameters": {"type": "object"}}}], "tool_choice": {"type": "function", "function": {"name": "lookup_order"}}, "max_tokens": 24}
+```
+
+- 记录可选 `tools`（非空对象数组，原样透传给 `/v1/chat/completions`）与 `tool_choice`（字符串或对象；出现 `tool_choice` 必须同时有 `tools`，空字符串/其他类型启动时报错并带行号）。`prompt_file` 元数据新增 `tool_records`，分析报告数据集描述变为 `dataset(N rec, M multi-turn, K with tools)`。
+- 流式解析同时识别 `delta.content` 与 `delta.tool_calls`：TTFT 在首个有内容的 content 或 tool_call 片段（function `name` 或非空 `arguments`）到达时计时；服务端不返回 `usage` 时按 content 片段 + tool_call 片段近似 token 数；每个成功请求额外记录 `tool_calls`（不同 `index` 个数）与 `finish_reason`。
+- 每档新增 `tool_call_requests`（返回 ≥1 个 tool call 的成功请求数）、`tool_call_rate`（÷ 总请求数）、`avg_tool_calls`（成功请求平均 tool call 数，并行多工具会 >1）；纯文本负载恒为 0。`analyze.py` 在存在 tool call 活动时于运行汇总表追加 `tool calls @peak` 列（如 100.0%），无 tool call 的运行保持旧表头。
+- 不含工具执行与多轮 Agent 循环：每个请求只发一次，不解析 `tool_calls` 结果回填后续消息；也不解析旧版 `function_call` 字段。`tools/mock_server.py` 在请求带非空 `tools` 且 `tool_choice != "none"` 时按 `max_tokens` 分片流式返回 `delta.tool_calls`（`finish_reason="tool_calls"`），用于 CPU 冒烟；`examples/tool_replay_sample.jsonl` + `make mock-tools` + CI tool-calling 冒烟步骤验证该链路。schema 升至 `2.7`。
 
 ## 生产验收：SLO goodput 与回归门禁（v0.3.0）
 
@@ -317,7 +348,7 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `RESULTS_DIR` | `results/gpu` 或 `results/mock` | 结果目录 |
 | `PROMPT_MODE` | `shared` | `shared` 或 `varied` |
 | `PROMPT_STYLE` | 真实 `instruct`；mock `words` | `words` 或 `instruct` |
-| `PROMPT_FILE` | 空 | 可选 JSONL 流量回放路径（如 `examples/replay_sample.jsonl`）；设置后覆盖合成 prompt 构造 |
+| `PROMPT_FILE` | 空 | 可选 JSONL 流量回放路径（如 `examples/replay_sample.jsonl`、`examples/tool_replay_sample.jsonl`）；记录可带 `tools` / `tool_choice`；设置后覆盖合成 prompt 构造 |
 | `SOAK_SECONDS` | `0` | closed 模式下 > 0 时启用持续压测（替代 `NUM_PROMPTS`） |
 | `BUCKET_SECONDS` | `0` | > 0 时启用时间序列分桶与稳定性统计（closed/open 均可用）；同时启用 `METRICS_URL` 时一并产出 `server_series` |
 | `METRICS_URL` | 空 | 可选 Prometheus `/metrics` 地址（如 `http://127.0.0.1:8000/metrics`），透传 `--metrics-url` |
@@ -344,28 +375,30 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 |---|---|
 | `LICENSE` | MIT 许可证 |
 | `CHANGELOG.md` | 版本变更与实测摘要 |
-| `Makefile` | 快捷命令：`make test` / `make mock` / `make mock-open` / `make mock-replay` / `make mock-soak` / `make gate BASELINE=... CANDIDATE=...` / `make dry-run` |
-| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + closed/open/replay/soak（含服务端 metrics 与逐桶对齐）mock 矩阵 + 门禁冒烟（含服务端阈值） |
+| `Makefile` | 快捷命令：`make test` / `make mock` / `make mock-open` / `make mock-replay` / `make mock-tools` / `make mock-soak` / `make gate BASELINE=... CANDIDATE=...` / `make dry-run` |
+| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + closed/open/replay/tool-calling/soak（含服务端 metrics 与逐桶对齐）mock 矩阵 + 门禁冒烟（含服务端阈值） |
 | `serve.sh` | Docker 起 vLLM；支持 TP / cache / GPUs / 启动参数 / `--dry-run`，等待 `/health` 并打印日志诊断 |
-| `bench.py` | 异步流式压测；closed 并发与持续压测、open 到达率（constant/Poisson）、JSONL 单轮/多轮流量回放、时间序列分桶与稳定性统计、可选 Prometheus 服务端指标采样（档级汇总 + `server_series` 逐桶对齐）、TTFT/TPOT、吞吐、错误率、可选 SLO/goodput、原子写 JSON（schema 2.6） |
-| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线、开环请求率表、数据集回放标注、时间序列 soak 稳定性表、服务端 Prometheus 档级指标表与逐桶时间序列表、按 tag 去重保留最新 |
+| `bench.py` | 异步流式压测；closed 并发与持续压测、open 到达率（constant/Poisson）、JSONL 单轮/多轮/tool-calling（`tools` + `tool_choice`，解析流式 `tool_calls`）流量回放、时间序列分桶与稳定性统计、可选 Prometheus 服务端指标采样（档级汇总 + `server_series` 逐桶对齐）、TTFT/TPOT、吞吐、错误率、可选 SLO/goodput、原子写 JSON（schema 2.7） |
+| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线、开环请求率表、数据集回放标注（含 tools 数量）、`tool calls @peak` 列、时间序列 soak 稳定性表、服务端 Prometheus 档级指标表与逐桶时间序列表、按 tag 去重保留最新 |
 | `gate.py` | 基线 vs 候选回归门禁：按并发档或请求率档比较吞吐跌幅、TTFT/TPOT p95 涨幅、错误率与 SLO 达成率阈值；候选带 soak stability 时追加吞吐漂移、TTFT p95 漂移、吞吐 CV、桶错误率与最低桶 SLO 检查；可选服务端阈值（前缀缓存命中率下限、峰值 KV cache 上限、抢占计数上限），输出 Markdown/JSON 并以退出码判定 |
 | `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；`LOAD_MODE=closed|open` 切换负载模型，自动清理容器/子进程并生成报告；可选自动回归门禁 |
-| `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`，以及 vLLM 风格 `/metrics`） |
+| `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`，以及 vLLM 风格 `/metrics`）；请求带非空 `tools` 且 `tool_choice != "none"` 时改为流式返回 `delta.tool_calls`（`finish_reason="tool_calls"`） |
 | `tools/wait_gpu_and_bench.ps1` | 等待本机安全回归结束 + GPU 空闲，卸载 Ollama，自动跑独占 vLLM 压测并写报告（需连续 5 分钟无 runner） |
 | `tools/gap_bench.ps1` | 短空隙守候：等 15s 无 runner 即起 eager vLLM；runner 回来立即中止自己的 vLLM，不杀其他任务 |
 | `tools/run_vllm_cudagraph.ps1` | 干净窗口一次性跑默认 CUDA Graph vLLM 压测并生成报告 |
 | `tools/run_local_matrix.ps1` | 本地单卡可复用矩阵：等待安静窗口，跑 instruct prompt 的 cache on/off（`tp1_cache_on`/`tp1_cache_off`），支持 `-PromptMode shared|varied`、`-SloTtftMs`/`-SloTpotMs`、可加 `-IncludeOllama`；被抢占自动放弃本次数据 |
 | `examples/replay_sample.jsonl` | 4 条示例流量（2 条单轮 prompt + 2 条带 `max_tokens` 覆盖的多轮 `messages`），用于 `make mock-replay` 与 CI |
-| `tests/test_bench.py` | 34 项测试：分位数、prompt 两种风格、JSONL 流量加载与循环选取、SLO/goodput、开环到达计划与汇总、时间序列分桶/漂移/部分桶处理、Prometheus 解析与服务端指标汇总、服务端逐桶对齐（首桶/跨桶/空桶/partial）、报告 SLO/开环/数据集/时间序列/服务端指标/服务端逐桶标注、gate 通过/回归/缺失档位（closed & open）/稳定性项/服务端阈值、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open/replay/soak（含 metrics 与 server_series）mock 端到端 |
+| `examples/tool_replay_sample.jsonl` | 2 条工具调用示例（1 条单轮 + 1 条多轮，均带 `tools`，含 `tool_choice` 对象与 `max_tokens` 覆盖），用于 `make mock-tools` 与 CI |
+| `tests/test_bench.py` | 39 项测试：分位数、prompt 两种风格、JSONL 流量加载与循环选取、`tools`/`tool_choice` 加载校验与 `_delta_token_signal` 解析、tool call 档位指标、SLO/goodput、开环到达计划与汇总、时间序列分桶/漂移/部分桶处理、Prometheus 解析与服务端指标汇总、服务端逐桶对齐（首桶/跨桶/空桶/partial）、报告 SLO/开环/数据集/工具调用列/时间序列/服务端指标/服务端逐桶标注、gate 通过/回归/缺失档位（closed & open）/稳定性项/服务端阈值、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open/replay/tool-calling/soak（含 metrics 与 server_series）mock 端到端 |
 
 ## 验证
 
 ```bash
-python3 -m pytest -q tests    # Linux/WSL: 34 passed（Windows 上 3 项 bash 测试会 skip，未实测）
+python3 -m pytest -q tests    # Linux/WSL: 39 passed（Windows 上 3 项 bash 测试会 skip，未实测）
 MOCK=1 bash run_all.sh        # closed mock 4 个点，0 失败
 make mock-open                # open-loop mock 4 个点，0 失败，生成 results/mock-open/report.md
 make mock-replay              # JSONL 流量回放 mock 4 个点，0 失败，生成 results/mock-replay/report.md
+make mock-tools               # 工具调用回放 mock 4 个点，0 失败，tool_call_rate=100%，生成 results/mock-tools/report.md
 make mock-soak                # 持续压测 + 时间序列 + Prometheus 服务端指标（含逐桶 server_series）mock 矩阵，0 失败，生成 results/mock-soak/report.md
 python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Makefile 快捷跑
 ```
@@ -375,7 +408,8 @@ python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Ma
 - 云主机无 GPU/Docker/NVIDIA toolkit，只用于 mock 干跑和代码测试；真实性能数据必须在本地 GPU 或其他 GPU 机器上跑，mock 数据不要和真实结果混在同一张表比较。
 - vLLM 0.34 的 cache-off 参数是 `--disable-prefix-caching`（旧版/部分镜像可能是 `--no-enable-prefix-caching`）；`serve.sh` 已改为新参数，并保留 `CACHE_OFF_FLAG=...` 覆盖。
 - 默认 `prompt_style=words` 的旧结果里，Qwen2.5-0.5B-Instruct 平均只输出约 13 个 token（Ollama 约 31 个）；`instruct` 模式下 vLLM 输出满 64 token，但 Ollama 仍平均约 23 token。跨引擎请用 `tok/s/stream @peak`（聚合吞吐 ÷ 并发）以及 TTFT/TPOT，不能直接比较聚合 `output tok/s`；同一引擎内的并发趋势仍可比较。
-- `bench.py` 覆盖 OpenAI 兼容的 `/v1/chat/completions` 流式接口，支持单轮与多轮 `messages` 回放，但不含 embeddings / rerank，也不支持 tool/function calling 字段（仅解析 `role`/`content`/可选 `name`）。
+- `bench.py` 覆盖 OpenAI 兼容的 `/v1/chat/completions` 流式接口，支持单轮与多轮 `messages` 回放及记录级 `tools` / `tool_choice`（解析流式 `delta.tool_calls`），不含 embeddings / rerank；消息仅支持字符串 content，不解析多模态 content 数组，也不解析旧版 `function_call` 字段。
+- 工具调用回放只发一次请求：不执行工具、不把 `tool_calls` 结果回填到后续消息，也不是多轮 Agent 编排；`tool_call_rate` 分母为全部请求（含失败请求），`avg_tool_calls` 分母为成功请求，并行多工具时 `avg_tool_calls` 可大于 1。服务端不返回 `usage` 时 tool-call 负载的 token 数按 content 片段 + tool_call 片段近似。
 - `--prompt-file` 目前按记录顺序循环回放，不按线上到达时间戳重放，也不解析真实对话中的多模态 content 数组；每个档位（并发或请求率）都会从第 0 条记录重新开始。
 - prefix caching 比较使用 `shared` prompt 验证收益；`varied` 对照用于证明无共享前缀时收益消失；真实缓存命中还取决于服务端缓存策略和请求顺序。
 - `gate.py` 只接受 `bench.py` 原始 JSON（不是 `summary.json`）；闭环按并发档、开环按目标请求率档位比较共有档位。做门禁时基线/候选必须保持相同模型、负载模式、prompt 参数与档位配置，否则差异不可归因。
