@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# run_all.sh -- run the TP x prefix-cache matrix, benchmark each point, and build a report.
+#
+# Modes:
+#   MOCK=1 ./run_all.sh              CPU-only dry run against tools/mock_server.py (no GPU needed)
+#   MODEL=Qwen/Qwen2.5-7B-Instruct ./run_all.sh   real vLLM run (Docker + NVIDIA container toolkit)
+#
+# Common env overrides:
+#   TPS="1 2 4"  CONCURRENCY="1,4,16,64"  NUM_PROMPTS=32  INPUT_TOKENS=512  OUTPUT_TOKENS=256
+#   HOST=127.0.0.1  PORT=8000  RESULTS_DIR=results/...  PROMPT_MODE=shared|varied
+#   PROMPT_STYLE=words|instruct  (real vLLM defaults to instruct; mock defaults to words)
+#   WARMUP=2  COOLDOWN=0  TAG_PREFIX=""  CONTINUE_ON_ERROR=0
+set -euo pipefail
+cd "$(dirname "$0")"
+
+MOCK="${MOCK:-0}"
+MODE="${BACKEND:-vllm}"
+if [[ "$MOCK" == "1" ]]; then MODE="mock"; fi
+case "$MODE" in
+  vllm|mock) ;;
+  *) echo "BACKEND/MOCK must select vllm or mock" >&2; exit 2 ;;
+esac
+
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8000}"
+WARMUP="${WARMUP:-2}"
+COOLDOWN="${COOLDOWN:-0}"
+PROMPT_MODE="${PROMPT_MODE:-shared}"
+CONTINUE_ON_ERROR="${CONTINUE_ON_ERROR:-0}"
+MOCK_PREFILL_MS="${MOCK_PREFILL_MS:-30}"
+MOCK_TOKEN_MS="${MOCK_TOKEN_MS:-2}"
+
+if [[ "$MODE" == "mock" ]]; then
+  MODEL="${MODEL:-mock}"
+  TPS="${TPS:-1 2}"
+  CONCURRENCY="${CONCURRENCY:-1,4}"
+  NUM_PROMPTS="${NUM_PROMPTS:-8}"
+  INPUT_TOKENS="${INPUT_TOKENS:-128}"
+  OUTPUT_TOKENS="${OUTPUT_TOKENS:-32}"
+  TAG_PREFIX="${TAG_PREFIX:-mock_}"
+  PROMPT_STYLE="${PROMPT_STYLE:-words}"
+  RESULTS_DIR="${RESULTS_DIR:-results/mock}"
+  REPORT="${REPORT:-${RESULTS_DIR}/report.md}"
+else
+  MODEL="${MODEL:-Qwen/Qwen2.5-7B-Instruct}"
+  TPS="${TPS:-1 2 4}"
+  CONCURRENCY="${CONCURRENCY:-1,4,16,64}"
+  NUM_PROMPTS="${NUM_PROMPTS:-32}"
+  INPUT_TOKENS="${INPUT_TOKENS:-512}"
+  OUTPUT_TOKENS="${OUTPUT_TOKENS:-256}"
+  TAG_PREFIX="${TAG_PREFIX:-}"
+  PROMPT_STYLE="${PROMPT_STYLE:-instruct}"
+  RESULTS_DIR="${RESULTS_DIR:-results/gpu}"
+  REPORT="${REPORT:-${RESULTS_DIR}/report.md}"
+fi
+
+mkdir -p "$RESULTS_DIR"
+
+MOCK_PID=""
+CURRENT_CONTAINER=""
+cleanup() {
+  local rc=$?
+  if [[ -n "$CURRENT_CONTAINER" ]]; then
+    docker rm -f "$CURRENT_CONTAINER" >/dev/null 2>&1 || true
+    CURRENT_CONTAINER=""
+  fi
+  if [[ -n "$MOCK_PID" ]]; then
+    kill "$MOCK_PID" >/dev/null 2>&1 || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    MOCK_PID=""
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
+
+wait_for_http() {
+  local url="$1" timeout_s="${2:-30}" i
+  for ((i = 0; i < timeout_s * 2; i++)); do
+    if curl -fsS "$url" >/dev/null 2>&1; then return 0; fi
+    sleep 0.5
+  done
+  return 1
+}
+
+if [[ "$MODE" == "mock" ]]; then
+  echo "=== mock mode: starting tools/mock_server.py on ${HOST}:${PORT} ==="
+  MOCK_LOG="${RESULTS_DIR}/mock_server.log"
+  MOCK_PREFILL_MS="$MOCK_PREFILL_MS" MOCK_TOKEN_MS="$MOCK_TOKEN_MS" \
+    python3 -m uvicorn tools.mock_server:app --host "$HOST" --port "$PORT" --log-level warning \
+    >"$MOCK_LOG" 2>&1 &
+  MOCK_PID=$!
+  if ! wait_for_http "http://${HOST}:${PORT}/health" 30; then
+    echo "mock server failed to become ready; log:" >&2
+    tail -50 "$MOCK_LOG" >&2 || true
+    exit 1
+  fi
+  echo "mock server ready (pid ${MOCK_PID}); mock data validates the harness, NOT GPU performance"
+else
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "docker not found; use MOCK=1 ./run_all.sh for a CPU-only dry run" >&2
+    exit 1
+  fi
+fi
+
+gpus_for() {
+  case "$1" in
+    1) echo '"device=0"' ;;
+    2) echo '"device=0,1"' ;;
+    4) echo '"device=0,1,2,3"' ;;
+    *) echo all ;;
+  esac
+}
+
+FAILED=0
+for tp in $TPS; do
+  for cache in on off; do
+    tag="${TAG_PREFIX}tp${tp}_cache_${cache}"
+    out="${RESULTS_DIR}/${tag}.json"
+    echo "=== ${tag} ==="
+    if [[ "$MODE" == "vllm" ]]; then
+      name="vllm-tp${tp}-${cache}-${PORT}"
+      CURRENT_CONTAINER="$name"
+      GPUS="$(gpus_for "$tp")" ./serve.sh --tp "$tp" --cache "$cache" --port "$PORT" --model "$MODEL" --name "$name"
+    fi
+
+    set +e
+    python3 bench.py --base-url "http://${HOST}:${PORT}" --model "$MODEL" \
+      --concurrency "$CONCURRENCY" --num-prompts "$NUM_PROMPTS" \
+      --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" \
+      --warmup "$WARMUP" --cooldown "$COOLDOWN" --prompt-mode "$PROMPT_MODE" \
+      --prompt-style "$PROMPT_STYLE" \
+      --tag "$tag" --out "$out"
+    rc=$?
+    set -e
+
+    if [[ "$MODE" == "vllm" ]]; then
+      docker rm -f "${CURRENT_CONTAINER:-$name}" >/dev/null 2>&1 || true
+      CURRENT_CONTAINER=""
+    fi
+    if [[ "$rc" -ne 0 ]]; then
+      FAILED=$((FAILED + 1))
+      echo "benchmark failed for ${tag} (exit ${rc})" >&2
+      if [[ "$CONTINUE_ON_ERROR" != "1" ]]; then
+        exit "$rc"
+      fi
+    fi
+  done
+done
+
+echo "=== analyzing ${RESULTS_DIR} ==="
+python3 analyze.py "$RESULTS_DIR" --out "$REPORT" --json-out "${RESULTS_DIR}/summary.json"
+echo "report -> ${REPORT}"
+
+if [[ "$FAILED" -gt 0 ]]; then
+  echo "${FAILED} benchmark point(s) failed" >&2
+  exit 1
+fi
