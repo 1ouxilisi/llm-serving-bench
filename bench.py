@@ -32,7 +32,9 @@ Notes:
     technical context + question so instruction-tuned models actually produce long replies.
   * --prompt-file reads JSONL records with either "prompt" (string) or "messages"
     (OpenAI chat messages array, covering multi-turn replay); optional "max_tokens"
-    overrides --output-tokens per record. Requests cycle through the file in order.
+    overrides --output-tokens per record; optional "tools" / "tool_choice" send a
+    tool/function-calling workload (streamed tool_calls deltas count as first token).
+    Requests cycle through the file in order.
   * --metrics-url optionally scrapes a Prometheus endpoint (e.g. vLLM /metrics)
     before, during and after each level to report server-side token rates,
     prefix-cache hit rate, queue depth and KV-cache usage.
@@ -56,7 +58,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.6"
+SCHEMA_VERSION = "2.7"
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -118,6 +120,8 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
       * "prompt": non-empty string -> single user message, or
       * "messages": non-empty list of {"role": str, "content": str} (multi-turn).
     Optional "max_tokens" (positive int) overrides --output-tokens per record.
+    Optional "tools" (non-empty list of OpenAI tool objects) and "tool_choice"
+    (string or object; requires "tools") turn the record into a tool-calling request.
     Optional "id" is kept for tracing only.
 
     Returns (records, metadata). Raises ValueError with line number on bad input.
@@ -174,6 +178,24 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
             if isinstance(mt, bool) or not isinstance(mt, int) or mt <= 0:
                 raise ValueError(f"{p.name}:{line_no}: 'max_tokens' must be a positive integer")
             rec["max_tokens"] = mt
+        raw_tools = obj.get("tools")
+        if raw_tools is not None:
+            if not isinstance(raw_tools, list) or not raw_tools:
+                raise ValueError(f"{p.name}:{line_no}: 'tools' must be a non-empty list")
+            for ti, tool in enumerate(raw_tools):
+                if not isinstance(tool, dict):
+                    raise ValueError(f"{p.name}:{line_no}: tools[{ti}] must be an object")
+            rec["tools"] = raw_tools
+        raw_choice = obj.get("tool_choice")
+        if raw_choice is not None:
+            if "tools" not in rec:
+                raise ValueError(f"{p.name}:{line_no}: 'tool_choice' requires 'tools'")
+            if isinstance(raw_choice, str):
+                if not raw_choice.strip():
+                    raise ValueError(f"{p.name}:{line_no}: 'tool_choice' string must be non-empty")
+            elif not isinstance(raw_choice, dict):
+                raise ValueError(f"{p.name}:{line_no}: 'tool_choice' must be a string or object")
+            rec["tool_choice"] = raw_choice
         if isinstance(obj.get("id"), (str, int)):
             rec["id"] = str(obj["id"])
         records.append(rec)
@@ -188,23 +210,29 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
         "records": len(records),
         "multi_turn_records": sum(1 for r in records if len(r["messages"]) > 1),
         "max_tokens_overrides": sum(1 for r in records if "max_tokens" in r),
+        "tool_records": sum(1 for r in records if "tools" in r),
     }
     return records, meta
 
 
-def request_for_index(
-    args: argparse.Namespace, request_index: int
-) -> tuple[str | None, list[dict[str, str]] | None, int]:
-    """Return (prompt, messages, max_tokens) for a request index.
+def request_for_index(args: argparse.Namespace, request_index: int) -> dict[str, Any]:
+    """Return the request spec for one request index.
 
-    Dataset replay (args.prompt_records) cycles through records in order; otherwise
-    a synthetic single-turn prompt is generated with the existing prompt settings.
+    Keys: ``prompt``, ``messages``, ``max_tokens``, ``tools``, ``tool_choice``.
+    Dataset replay (args.prompt_records) cycles through records in order, carrying
+    that record's optional tools/tool_choice; otherwise a synthetic single-turn
+    prompt is generated with the existing prompt settings (no tools).
     """
     records = getattr(args, "prompt_records", None)
     if records:
         rec = records[request_index % len(records)]
-        max_tokens = int(rec.get("max_tokens") or args.output_tokens)
-        return None, rec["messages"], max_tokens
+        return {
+            "prompt": None,
+            "messages": rec["messages"],
+            "max_tokens": int(rec.get("max_tokens") or args.output_tokens),
+            "tools": rec.get("tools"),
+            "tool_choice": rec.get("tool_choice"),
+        }
     prompt = make_prompt(
         args.input_tokens,
         seed=args.seed,
@@ -212,7 +240,13 @@ def request_for_index(
         mode=args.prompt_mode,
         style=args.prompt_style,
     )
-    return prompt, None, int(args.output_tokens)
+    return {
+        "prompt": prompt,
+        "messages": None,
+        "max_tokens": int(args.output_tokens),
+        "tools": None,
+        "tool_choice": None,
+    }
 
 
 def percentile(xs: list[float], p: float) -> float:
@@ -235,6 +269,38 @@ def chat_completions_url(base_url: str) -> str:
     return base + "/v1/chat/completions"
 
 
+def _delta_token_signal(delta: dict[str, Any]) -> tuple[bool, int, list[int]]:
+    """Inspect one streamed chat delta.
+
+    Returns ``(first_token_signal, chunk_increment, tool_call_indices)``. Text
+    content and streamed ``tool_calls`` fragments (function name or non-empty
+    argument fragment) both count as generated tokens, so tool-calling workloads
+    measure TTFT at the first tool-call delta instead of failing with
+    "no content streamed". Empty deltas (role-only, finish_reason-only) do not
+    count.
+    """
+    content = delta.get("content")
+    signal = bool(content)
+    inc = 1 if content else 0
+    indices: list[int] = []
+    raw_calls = delta.get("tool_calls")
+    if isinstance(raw_calls, list):
+        for tc in raw_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = fn.get("name")
+            args = fn.get("arguments")
+            if name or (isinstance(args, str) and args):
+                signal = True
+                inc += 1
+            try:
+                indices.append(int(tc.get("index", 0)))
+            except (TypeError, ValueError):
+                indices.append(0)
+    return signal, inc, indices
+
+
 async def one_request(
     session: aiohttp.ClientSession,
     base_url: str,
@@ -245,10 +311,12 @@ async def one_request(
     api_key: str = "",
     *,
     messages: list[dict[str, str]] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     url = chat_completions_url(base_url)
     chat_messages = messages if messages is not None else [{"role": "user", "content": prompt or ""}]
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": chat_messages,
         "max_tokens": max_tokens,
@@ -256,7 +324,11 @@ async def one_request(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.4"}
+    if tools:
+        payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.7"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -265,6 +337,8 @@ async def one_request(
     n_chunks = 0
     usage_tokens: int | None = None
     usage_prompt_tokens: int | None = None
+    tool_indices: set[int] = set()
+    finish_reason: str | None = None
     try:
         timeout = aiohttp.ClientTimeout(total=timeout_s, sock_connect=min(15.0, timeout_s))
         async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
@@ -292,17 +366,23 @@ async def one_request(
                 if usage.get("prompt_tokens") is not None:
                     usage_prompt_tokens = int(usage["prompt_tokens"])
                 for ch in obj.get("choices") or []:
-                    delta = ch.get("delta") or {}
-                    content = delta.get("content")
-                    if content:
-                        if ttft is None:
-                            ttft = time.perf_counter() - t0
-                        n_chunks += 1
+                    if not isinstance(ch, dict):
+                        continue
+                    if ch.get("finish_reason"):
+                        finish_reason = str(ch["finish_reason"])
+                    delta = ch.get("delta")
+                    if not isinstance(delta, dict):
+                        continue
+                    signal, inc, idxs = _delta_token_signal(delta)
+                    if signal and ttft is None:
+                        ttft = time.perf_counter() - t0
+                    n_chunks += inc
+                    tool_indices.update(idxs)
         total = time.perf_counter() - t0
         if ttft is None:
             return {
                 "ok": False,
-                "err": "no content streamed",
+                "err": "no content or tool calls streamed",
                 "latency_ms": total * 1000.0,
             }
         toks = usage_tokens if usage_tokens is not None else n_chunks
@@ -316,6 +396,8 @@ async def one_request(
             "tokens": toks,
             "prompt_tokens": usage_prompt_tokens,
             "token_source": token_source,
+            "tool_calls": len(tool_indices),
+            "finish_reason": finish_reason,
         }
     except Exception as exc:  # noqa: BLE001 - collect per-request failure, do not abort the level
         return {
@@ -682,6 +764,8 @@ def summarize_level(
     toks = sum(int(r.get("tokens", 0)) for r in ok)
     prompt_tokens = [r["prompt_tokens"] for r in ok if r.get("prompt_tokens") is not None]
     n = len(results)
+    tool_calls_total = sum(int(r.get("tool_calls", 0) or 0) for r in ok)
+    tool_requests = sum(1 for r in ok if int(r.get("tool_calls", 0) or 0) > 0)
     ttft_limit = float(slo_ttft_ms) if slo_ttft_ms and slo_ttft_ms > 0 else None
     tpot_limit = float(slo_tpot_ms) if slo_tpot_ms and slo_tpot_ms > 0 else None
     slo_enabled = ttft_limit is not None or tpot_limit is not None
@@ -728,6 +812,9 @@ def summarize_level(
         "slo_ok": slo_ok,
         "slo_attainment": slo_attainment,
         "goodput_rps": goodput_rps,
+        "tool_call_requests": tool_requests,
+        "tool_call_rate": round(tool_requests / n, 4) if n else 0.0,
+        "avg_tool_calls": round(tool_calls_total / len(ok), 2) if ok else 0.0,
     }
     if load_mode == "open":
         level.update({
@@ -902,18 +989,20 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
             sampler.start_loop(t0)
 
         async def worker(i: int) -> None:
-            prompt, messages, max_tokens = request_for_index(args, i)
+            spec = request_for_index(args, i)
             async with sem:
                 start_rel = time.perf_counter() - t0
                 r = await one_request(
                     session,
                     args.base_url,
                     args.model,
-                    prompt,
-                    max_tokens,
+                    spec["prompt"],
+                    spec["max_tokens"],
                     args.timeout,
                     args.api_key,
-                    messages=messages,
+                    messages=spec["messages"],
+                    tools=spec["tools"],
+                    tool_choice=spec["tool_choice"],
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -961,17 +1050,19 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
             while time.perf_counter() < deadline:
                 i = next_index
                 next_index += 1
-                prompt, messages, max_tokens = request_for_index(args, i)
+                spec = request_for_index(args, i)
                 start_rel = time.perf_counter() - t0
                 r = await one_request(
                     session,
                     args.base_url,
                     args.model,
-                    prompt,
-                    max_tokens,
+                    spec["prompt"],
+                    spec["max_tokens"],
                     args.timeout,
                     args.api_key,
-                    messages=messages,
+                    messages=spec["messages"],
+                    tools=spec["tools"],
+                    tool_choice=spec["tool_choice"],
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -1039,18 +1130,20 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
     async with aiohttp.ClientSession(connector=connector) as session:
         async def worker(i: int) -> None:
             nonlocal active
-            prompt, messages, max_tokens = request_for_index(args, i)
+            spec = request_for_index(args, i)
             start_rel = time.perf_counter() - t0
             try:
                 r = await one_request(
                     session,
                     args.base_url,
                     args.model,
-                    prompt,
-                    max_tokens,
+                    spec["prompt"],
+                    spec["max_tokens"],
                     args.timeout,
                     args.api_key,
-                    messages=messages,
+                    messages=spec["messages"],
+                    tools=spec["tools"],
+                    tool_choice=spec["tool_choice"],
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -1160,11 +1253,17 @@ async def run(args: argparse.Namespace) -> int:
     effective_prompt_mode = "dataset" if prompt_records else args.prompt_mode
 
     if args.warmup > 0:
-        warm_prompt: str | None = make_prompt(64, seed=args.seed, mode="shared", style=args.prompt_style)
-        warm_messages: list[dict[str, str]] | None = None
         if prompt_records:
-            warm_prompt = None
-            warm_messages = prompt_records[0]["messages"]
+            warm_spec = request_for_index(args, 0)
+            warm_prompt: str | None = warm_spec["prompt"]
+            warm_messages: list[dict[str, str]] | None = warm_spec["messages"]
+            warm_tools = warm_spec["tools"]
+            warm_tool_choice = warm_spec["tool_choice"]
+        else:
+            warm_prompt = make_prompt(64, seed=args.seed, mode="shared", style=args.prompt_style)
+            warm_messages = None
+            warm_tools = None
+            warm_tool_choice = None
         async with aiohttp.ClientSession() as session:
             for _ in range(args.warmup):
                 await one_request(
@@ -1176,6 +1275,8 @@ async def run(args: argparse.Namespace) -> int:
                     args.timeout,
                     args.api_key,
                     messages=warm_messages,
+                    tools=warm_tools,
+                    tool_choice=warm_tool_choice,
                 )
 
     out: dict[str, Any] = {
@@ -1285,7 +1386,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--prompt-mode", choices=("shared", "varied"), default="shared")
     ap.add_argument("--prompt-style", choices=("words", "instruct"), default="words")
     ap.add_argument("--prompt-file", default="",
-                    help="JSONL workload to replay (single-turn 'prompt' or multi-turn 'messages' records)")
+                    help="JSONL workload to replay (single-turn 'prompt', multi-turn 'messages', optional 'tools'/'tool_choice')")
     ap.add_argument("--slo-ttft-ms", type=float, default=0.0,
                     help="optional TTFT SLO in ms; 0 disables SLO/goodput reporting")
     ap.add_argument("--slo-tpot-ms", type=float, default=0.0,
