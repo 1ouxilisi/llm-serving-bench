@@ -40,3 +40,10 @@ jobs:
           MOCK: "1"
           PORT: "18000"
           RESULTS_DIR: results/mock-ci
+
+      - name: Run regression gate smoke test
+        run: |
+          python gate.py \
+            --baseline results/mock-ci/mock_tp1_cache_on.json \
+            --candidate results/mock-ci/mock_tp1_cache_on.json \
+            --out results/mock-ci/gate.md --json-out results/mock-ci/gate.json

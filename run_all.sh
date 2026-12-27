@@ -10,6 +10,8 @@
 #   HOST=127.0.0.1  PORT=8000  RESULTS_DIR=results/...  PROMPT_MODE=shared|varied
 #   PROMPT_STYLE=words|instruct  (real vLLM defaults to instruct; mock defaults to words)
 #   WARMUP=2  COOLDOWN=0  TAG_PREFIX=""  CONTINUE_ON_ERROR=0
+#   SLO_TTFT_MS=0  SLO_TPOT_MS=0  (0 disables SLO/goodput columns)
+#   GATE_BASELINE=/path/base.json  GATE_CANDIDATE=/path/cand.json (optional regression gate)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -29,6 +31,10 @@ PROMPT_MODE="${PROMPT_MODE:-shared}"
 CONTINUE_ON_ERROR="${CONTINUE_ON_ERROR:-0}"
 MOCK_PREFILL_MS="${MOCK_PREFILL_MS:-30}"
 MOCK_TOKEN_MS="${MOCK_TOKEN_MS:-2}"
+SLO_TTFT_MS="${SLO_TTFT_MS:-0}"
+SLO_TPOT_MS="${SLO_TPOT_MS:-0}"
+GATE_BASELINE="${GATE_BASELINE:-}"
+GATE_CANDIDATE="${GATE_CANDIDATE:-}"
 
 if [[ "$MODE" == "mock" ]]; then
   MODEL="${MODEL:-mock}"
@@ -128,7 +134,7 @@ for tp in $TPS; do
       --concurrency "$CONCURRENCY" --num-prompts "$NUM_PROMPTS" \
       --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" \
       --warmup "$WARMUP" --cooldown "$COOLDOWN" --prompt-mode "$PROMPT_MODE" \
-      --prompt-style "$PROMPT_STYLE" \
+      --prompt-style "$PROMPT_STYLE" --slo-ttft-ms "$SLO_TTFT_MS" --slo-tpot-ms "$SLO_TPOT_MS" \
       --tag "$tag" --out "$out"
     rc=$?
     set -e
@@ -150,6 +156,13 @@ done
 echo "=== analyzing ${RESULTS_DIR} ==="
 python3 analyze.py "$RESULTS_DIR" --out "$REPORT" --json-out "${RESULTS_DIR}/summary.json"
 echo "report -> ${REPORT}"
+
+if [[ -n "$GATE_BASELINE" ]]; then
+  candidate="${GATE_CANDIDATE:-${RESULTS_DIR}/${TAG_PREFIX}tp1_cache_on.json}"
+  echo "=== regression gate: baseline=${GATE_BASELINE} candidate=${candidate} ==="
+  python3 gate.py --baseline "$GATE_BASELINE" --candidate "$candidate" \
+    --out "${RESULTS_DIR}/gate.md" --json-out "${RESULTS_DIR}/gate.json"
+fi
 
 if [[ "$FAILED" -gt 0 ]]; then
   echo "${FAILED} benchmark point(s) failed" >&2

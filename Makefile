@@ -1,4 +1,4 @@
-.PHONY: install test mock dry-run
+.PHONY: install test mock dry-run gate
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -11,3 +11,6 @@ mock:
 
 dry-run:
 	bash serve.sh --tp 4 --cache on --dry-run
+
+gate:
+	python3 gate.py --baseline "$(BASELINE)" --candidate "$(CANDIDATE)"
