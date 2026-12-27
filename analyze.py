@@ -146,6 +146,11 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             for lv in r.get("levels", []))
         for r in runs
     )
+    has_itl = any(
+        any(int(lv.get("itl_sample_count", 0) or 0) > 0
+            for lv in r.get("levels", []))
+        for r in runs
+    )
     header = "| tag | model | prompt mode/style | peak output tok/s | tok/s/stream @peak | avg out tok @peak | peak at | TTFT p95 @peak | TPOT p50 @peak | error rate @peak |"
     divider = "|---|---|---|---|---|---|---|---|---|---|"
     if has_slo:
@@ -165,6 +170,9 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         divider += "---|"
     if has_truncated:
         header += " truncated @peak |"
+        divider += "---|"
+    if has_itl:
+        header += " ITL p95 @peak |"
         divider += "---|"
     lines.extend(["## 1. Run summary", "", header, divider])
     run_summaries = []
@@ -273,6 +281,10 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         if has_truncated:
             trunc_rate = float(peak.get("truncated_rate", 0.0) or 0.0)
             row += f" {trunc_rate * 100:.1f}% |"
+        if has_itl:
+            itl_val = peak.get("itl_p95_ms")
+            itl_txt = f"{float(itl_val):.2f} ms" if isinstance(itl_val, (int, float)) else "n/a"
+            row += f" {itl_txt} |"
         lines.append(row)
     lines.append("")
     notes: list[str] = []

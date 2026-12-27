@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.16.0 — 2026-12-27
+
+- `bench.py` 新增流式 token 间隔（ITL）采样：`_stream_round` 记录每个 content/tool_call delta 的到达时刻，同一 HTTP 轮内相邻样本差值写入 `itl_ms`；`one_request` 跨轮累计 `itl_ms`（不包含轮间工具等待），成功请求保留该列表。档位汇总新增 `itl_sample_count`、`itl_p50_ms`、`itl_p95_ms`、`itl_p99_ms`、`itl_max_ms`、`avg_itl_ms`（无样本时 null/0，兼容旧结果）；schema 升至 `2.13`，User-Agent 升至 `llm-serving-bench/2.13`。
+- `analyze.py`：任一档有 ITL 样本时运行汇总表追加 `ITL p95 @peak` 列，summary `peak` 保留全部 ITL 指标。
+- 测试增至 64 项（Linux 64 passed）：新增 ITL 档位汇总与旧结果兼容、报告 `ITL p95 @peak` 列、`one_request` 跨工具轮累计 ITL，以及 `MOCK_TOKEN_MS=12` 的 mock 端到端（2 请求 × 5 token → 8 个间隔样本，schema 2.13）。
+
 ## v0.15.0 — 2026-12-27
 
 - `gate.py` 新增可选质量阈值 `--max-retry-rate` 与 `--max-truncated-rate`（0–1）：按共有档位检查候选 `retry_rate` / `truncated_rate` 是否超限；默认不启用，不影响旧行为；启用时旧候选项缺少对应字段直接失败并提示需要 bench.py v0.13+/v0.14+。阈值、检查行、Markdown 报告与 JSON `thresholds`/`failures` 同步输出；gate JSON schema 升至 `1.3`（bench schema 仍为 `2.12`）。

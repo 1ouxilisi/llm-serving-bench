@@ -823,7 +823,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -995,6 +995,81 @@ def test_one_request_strict_stream_completion(monkeypatch):
         None, "http://example", "m", "hi", 4, 5.0, strict_stream=True,
     ))
     assert ok["ok"] is True and ok["stream_complete"] is True
+
+
+def test_summarize_level_itl_metrics():
+    results = [
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 2.0, "latency_ms": 30.0,
+         "tokens": 4, "itl_ms": [10.0, 20.0]},
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 2.0, "latency_ms": 40.0,
+         "tokens": 2, "itl_ms": [30.0]},
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 2.0, "latency_ms": 10.0,
+         "tokens": 1, "itl_ms": []},
+        {"ok": False, "err": "HTTP 500", "latency_ms": 5.0, "itl_ms": [999.0]},
+    ]
+    s = bench.summarize_level(2, results, 1.0, 8)
+    assert s["itl_sample_count"] == 3
+    assert s["itl_p50_ms"] == 20.0
+    assert s["itl_p95_ms"] == 30.0
+    assert s["itl_p99_ms"] == 30.0
+    assert s["itl_max_ms"] == 30.0
+    assert s["avg_itl_ms"] == 20.0
+    legacy = bench.summarize_level(1, [
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 2.0, "latency_ms": 10.0, "tokens": 1},
+    ], 1.0, 8)
+    assert legacy["itl_sample_count"] == 0
+    assert legacy["itl_p50_ms"] is None and legacy["itl_p95_ms"] is None
+    assert legacy["itl_p99_ms"] is None and legacy["itl_max_ms"] is None
+    assert legacy["avg_itl_ms"] is None
+
+
+def test_report_itl_column():
+    lv = _level(1, 100.0, 200.0)
+    lv.update({
+        "itl_sample_count": 4,
+        "itl_p50_ms": 8.0,
+        "itl_p95_ms": 12.5,
+        "itl_p99_ms": 14.0,
+        "itl_max_ms": 15.0,
+        "avg_itl_ms": 9.0,
+    })
+    run = _fake_run("tp1_cache_on", [lv])
+    report, summary = analyze.build_report([run])
+    assert "ITL p95 @peak" in report
+    assert "12.50 ms" in report
+    peak = summary["runs"][0]["peak"]
+    assert peak["itl_sample_count"] == 4
+    assert peak["itl_p95_ms"] == 12.5 and peak["itl_max_ms"] == 15.0
+    no_itl_report, _ = analyze.build_report([_fake_run("tp1_cache_off", [_level(1, 100.0, 200.0)])])
+    assert "ITL p95 @peak" not in no_itl_report
+
+
+def test_one_request_collects_itl_across_rounds(monkeypatch):
+    calls: list[int] = []
+
+    async def fake_stream(session, url, payload, headers, timeout_s, t0, round_idx):
+        calls.append(round_idx)
+        if round_idx == 1:
+            return {
+                "ok": True, "ttft_ms": 5.0, "chunks": 3, "usage_tokens": 3,
+                "usage_prompt_tokens": 4, "content": "", "finish_reason": "tool_calls",
+                "tool_calls": {0: {"id": "call_1", "name": "echo", "arguments": "{}"}},
+                "stream_complete": True, "itl_ms": [10.0, 20.0],
+            }
+        return {
+            "ok": True, "ttft_ms": 12.0, "chunks": 2, "usage_tokens": 2,
+            "usage_prompt_tokens": 4, "content": "ok", "finish_reason": "stop",
+            "tool_calls": {}, "stream_complete": True, "itl_ms": [30.0],
+        }
+
+    monkeypatch.setattr(bench, "_stream_round", fake_stream)
+    res = asyncio.run(bench.one_request(
+        None, "http://example", "m", "hi", 4, 5.0,
+        tools=[{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        max_tool_rounds=2, tool_delay_ms=0,
+    ))
+    assert res["ok"] is True and res["rounds"] == 2 and calls == [1, 2]
+    assert res["itl_ms"] == [10.0, 20.0, 30.0]
 
 
 def test_one_request_retry_loop_with_fake_stream(monkeypatch):
@@ -1245,7 +1320,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -1301,7 +1376,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -1355,7 +1430,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
@@ -1441,7 +1516,7 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "tool_replay_sample.jsonl"
@@ -1674,7 +1749,7 @@ def test_end_to_end_mock_tool_delay_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["max_tool_rounds"] == 2 and data["tool_delay_ms"] == 10.0
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["tool_records"] == 2
@@ -1733,7 +1808,7 @@ def test_end_to_end_mock_tool_delay_jitter_sequential(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["tool_delay_jitter_ms"] == 5.0
         assert data["tool_exec_mode"] == "sequential"
         assert data["tool_delay_ms"] is None
@@ -1780,7 +1855,7 @@ def test_end_to_end_mock_tool_loop_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["max_tool_rounds"] == 3
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["multi_turn_records"] == 1
@@ -1843,7 +1918,7 @@ def test_end_to_end_mock_retry_transient_failure(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.12"
+        assert data["schema_version"] == "2.13"
         assert data["max_retries"] == 2
         assert data["retry_backoff_ms"] == 1.0 and data["retry_backoff_max_ms"] == 5.0
         level = data["levels"][0]
@@ -1947,7 +2022,7 @@ def test_end_to_end_mock_strict_stream_truncation(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         strict_data = json.loads(strict_out.read_text(encoding="utf-8"))
-        assert strict_data["schema_version"] == "2.12"
+        assert strict_data["schema_version"] == "2.13"
         assert strict_data["strict_stream"] is True
         strict_level = strict_data["levels"][0]
         assert strict_level["ok"] == 3 and strict_level["fail"] == 1
@@ -1996,3 +2071,53 @@ def test_end_to_end_mock_strict_stream_truncation(tmp_path):
     assert by_tag["mock_tp1_cache_on"]["strict_stream"] is True
     assert by_tag["mock_tp1_cache_on"]["truncated_breakdown"][0]["truncated_requests"] == 1
     assert by_tag["mock_tp1_cache_off"]["strict_stream"] is False
+
+def test_end_to_end_mock_itl_samples(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "12"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "itl.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--concurrency", "1", "--num-prompts", "2", "--output-tokens", "5",
+             "--warmup", "0", "--tag", "mock_tp1_cache_on", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.13"
+        level = data["levels"][0]
+        assert level["ok"] == 2 and level["fail"] == 0
+        assert level["itl_sample_count"] == 8
+        assert level["itl_p50_ms"] > 0
+        assert level["itl_p95_ms"] >= level["itl_p50_ms"]
+        assert level["itl_max_ms"] >= level["itl_p95_ms"]
+        assert level["avg_itl_ms"] > 0
+
+        report_path = tmp_path / "report.md"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+             "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        report = report_path.read_text(encoding="utf-8")
+        assert "ITL p95 @peak" in report
+        summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+        assert summary["runs"][0]["peak"]["itl_sample_count"] == 8
+        assert summary["runs"][0]["peak"]["itl_p95_ms"] is not None
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()

@@ -51,6 +51,9 @@ Notes:
   * Stream completion is tracked from [DONE] plus finish_reason; successful
     requests missing either are reported as truncated. --strict-stream turns
     such incomplete streams into failures (error_kind=truncated).
+  * Inter-token latency (ITL) is sampled from actual SSE token-chunk arrival
+    times within each HTTP round; levels report itl_p50/p95/p99/max_ms and
+    avg_itl_ms across successful requests.
 """
 from __future__ import annotations
 
@@ -71,7 +74,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.12"
+SCHEMA_VERSION = "2.13"
 TOOL_EXEC_MODES = ("parallel", "sequential")
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_TOOL_RESULT = '{"ok":true}'
@@ -440,6 +443,8 @@ async def _stream_round(
     tool_acc: dict[int, dict[str, Any]] = {}
     finish_reason: str | None = None
     done_seen = False
+    itl_samples: list[float] = []
+    last_signal_t: float | None = None
     try:
         timeout = aiohttp.ClientTimeout(total=timeout_s, sock_connect=min(15.0, timeout_s))
         async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
@@ -480,8 +485,13 @@ async def _stream_round(
                     if not isinstance(delta, dict):
                         continue
                     signal, inc, _ = _delta_token_signal(delta)
-                    if signal and ttft is None:
-                        ttft = time.perf_counter() - t0
+                    if signal:
+                        now = time.perf_counter() - t0
+                        if last_signal_t is not None:
+                            itl_samples.append((now - last_signal_t) * 1000.0)
+                        last_signal_t = now
+                        if ttft is None:
+                            ttft = now
                     n_chunks += inc
                     text = delta.get("content")
                     if isinstance(text, str) and text:
@@ -506,6 +516,7 @@ async def _stream_round(
             "finish_reason": finish_reason,
             "done_seen": done_seen,
             "stream_complete": bool(done_seen and finish_reason is not None),
+            "itl_ms": itl_samples,
         }
     except Exception as exc:  # noqa: BLE001 - collect per-request failure, do not abort the level
         return {
@@ -610,12 +621,14 @@ async def one_request(
     counts extra attempts across all rounds. ``strict_stream`` turns a stream
     missing [DONE] or finish_reason into a ``truncated`` failure; otherwise the
     request succeeds and ``stream_complete`` stays false for aggregation.
+    ``itl_ms`` collects token-chunk inter-arrival intervals within each HTTP
+    round (tool-loop waits between rounds are excluded).
     """
     url = chat_completions_url(base_url)
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.12"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.13"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -631,6 +644,7 @@ async def one_request(
     attempts_total = 0
     retries_total = 0
     all_streams_complete = True
+    itl_samples: list[float] = []
     t0 = time.perf_counter()
     ttft_ms: float | None = None
     total_tokens = 0
@@ -704,6 +718,7 @@ async def one_request(
         if ttft_ms is None:
             ttft_ms = res["ttft_ms"]
         finish_reason = res["finish_reason"]
+        itl_samples.extend(float(v) for v in (res.get("itl_ms") or []))
         tool_acc = res["tool_calls"]
         total_tool_calls += len(tool_acc)
         if not tool_acc or round_idx >= max_rounds:
@@ -770,6 +785,7 @@ async def one_request(
         "retries": retries_total,
         "finish_reason": finish_reason,
         "stream_complete": all_streams_complete,
+        "itl_ms": itl_samples,
     }
 
 
@@ -1136,6 +1152,11 @@ def summarize_level(
     tool_waits = [float(r.get("tool_wait_ms", 0.0) or 0.0) for r in ok]
     model_lats = [float(r.get("model_latency_ms", r.get("latency_ms", 0.0)) or 0.0) for r in ok]
     model_tpots = [float(r["model_tpot_ms"]) for r in ok if r.get("model_tpot_ms") is not None]
+    itl_samples: list[float] = []
+    for r in ok:
+        vals = r.get("itl_ms")
+        if isinstance(vals, (list, tuple)):
+            itl_samples.extend(float(v) for v in vals if isinstance(v, (int, float)))
     loop_requests = sum(1 for v in rounds_vals if v > 1)
     error_kinds: dict[str, int] = {}
     for f in fails:
@@ -1189,6 +1210,12 @@ def summarize_level(
         "tpot_p50_ms": round(percentile(tpots, 50), 2),
         "tpot_p95_ms": round(percentile(tpots, 95), 2),
         "tpot_p99_ms": round(percentile(tpots, 99), 2),
+        "itl_sample_count": len(itl_samples),
+        "itl_p50_ms": round(percentile(itl_samples, 50), 2) if itl_samples else None,
+        "itl_p95_ms": round(percentile(itl_samples, 95), 2) if itl_samples else None,
+        "itl_p99_ms": round(percentile(itl_samples, 99), 2) if itl_samples else None,
+        "itl_max_ms": round(max(itl_samples), 2) if itl_samples else None,
+        "avg_itl_ms": round(sum(itl_samples) / len(itl_samples), 2) if itl_samples else None,
         "latency_p50_ms": round(percentile(lats, 50), 1),
         "latency_p95_ms": round(percentile(lats, 95), 1),
         "latency_p99_ms": round(percentile(lats, 99), 1),
