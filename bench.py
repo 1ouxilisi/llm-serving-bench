@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """llm-serving-bench v2 -- streaming load tester for OpenAI-compatible servers.
 
-Measures per concurrency level:
-  TTFT p50/p90/p95/p99 (ms), TPOT p50/p95/p99 (ms/token),
-  output tok/s, req/s, latency p50/p95/p99, failure rate.
-  Optional SLO mode (--slo-ttft-ms/--slo-tpot-ms) also reports SLO attainment
-  and goodput (requests meeting both SLOs per wall-clock second).
+Measures per concurrency level (closed-loop) or per target request rate
+(open-loop): TTFT p50/p90/p95/p99 (ms), TPOT p50/p95/p99 (ms/token),
+output tok/s, req/s, latency p50/p95/p99, failure rate.
+Optional SLO mode (--slo-ttft-ms/--slo-tpot-ms) also reports SLO attainment
+and goodput (requests meeting both SLOs per wall-clock second).
 
 Usage:
   python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
       --concurrency 1,4,16,64 --num-prompts 32 --input-tokens 512 --output-tokens 256 \
       --tag tp1_cache_on --out results/tp1_cache_on.json
+
+  # Open-loop: constant/Poisson arrivals at 2, 4, 8 req/s for 10s per rate
+  python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+      --load-mode open --request-rate 2,4,8 --duration 10 --arrival-process poisson \
+      --tag open_2_4_8 --out results/open_2_4_8.json
 
 Notes:
   * --input-tokens is an approximation (1 English word ~= 1.3 tokens on most tokenizers).
@@ -38,7 +43,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.1"
+SCHEMA_VERSION = "2.2"
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -201,13 +206,19 @@ async def one_request(
 
 
 def summarize_level(
-    concurrency: int,
+    concurrency: int | None,
     results: list[dict[str, Any]],
     wall_s: float,
     output_tokens_requested: int,
     *,
     slo_ttft_ms: float | None = None,
     slo_tpot_ms: float | None = None,
+    load_mode: str = "closed",
+    request_rate_rps: float | None = None,
+    duration_s: float | None = None,
+    arrival_process: str | None = None,
+    peak_in_flight: int | None = None,
+    avg_in_flight: float | None = None,
 ) -> dict[str, Any]:
     ok = [r for r in results if r.get("ok")]
     fails = [r for r in results if not r.get("ok")]
@@ -234,7 +245,8 @@ def summarize_level(
         slo_ok = sum(1 for r in ok if _meets_slo(r))
         slo_attainment = round(slo_ok / n, 4) if n else 0.0
         goodput_rps = round(slo_ok / wall_s, 2) if wall_s > 0 else 0.0
-    return {
+    level = {
+        "load_mode": load_mode,
         "concurrency": concurrency,
         "n": n,
         "ok": len(ok),
@@ -263,6 +275,15 @@ def summarize_level(
         "slo_attainment": slo_attainment,
         "goodput_rps": goodput_rps,
     }
+    if load_mode == "open":
+        level.update({
+            "request_rate_rps": float(request_rate_rps) if request_rate_rps is not None else None,
+            "duration_s": float(duration_s) if duration_s is not None else None,
+            "arrival_process": arrival_process,
+            "peak_in_flight": peak_in_flight if peak_in_flight is not None else 0,
+            "avg_in_flight": round(float(avg_in_flight), 2) if avg_in_flight is not None else 0.0,
+        })
+    return level
 
 
 async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any]:
@@ -305,6 +326,90 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
     )
 
 
+def build_arrival_offsets(rate_rps: float, duration_s: float, process: str, rng: random.Random) -> list[float]:
+    """Return relative arrival times (seconds) for an open-loop level."""
+    if rate_rps <= 0 or duration_s <= 0:
+        raise ValueError("request rate and duration must be > 0")
+    if process == "constant":
+        n = max(1, int(rate_rps * duration_s + 1e-9))
+        return [i / rate_rps for i in range(n)]
+    if process == "poisson":
+        offsets = [0.0]
+        t = 0.0
+        while True:
+            t += rng.expovariate(rate_rps)
+            if t >= duration_s:
+                break
+            offsets.append(t)
+        return offsets
+    raise ValueError(f"unknown arrival process: {process}")
+
+
+async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index: int = 0) -> dict[str, Any]:
+    rng = random.Random(args.seed * 1_000_003 + level_index * 7919 + int(round(rate_rps * 1000)))
+    offsets = build_arrival_offsets(rate_rps, args.duration, args.arrival_process, rng)
+    connector = aiohttp.TCPConnector(limit=0)
+    results: list[dict[str, Any]] = []
+    active = 0
+    peak_in_flight = 0
+    tasks: set[asyncio.Task[None]] = set()
+
+    async with aiohttp.ClientSession(connector=connector) as session:
+        async def worker(i: int) -> None:
+            nonlocal active
+            prompt = make_prompt(
+                args.input_tokens,
+                seed=args.seed,
+                request_index=i,
+                mode=args.prompt_mode,
+                style=args.prompt_style,
+            )
+            try:
+                r = await one_request(
+                    session,
+                    args.base_url,
+                    args.model,
+                    prompt,
+                    args.output_tokens,
+                    args.timeout,
+                    args.api_key,
+                )
+                results.append(r)
+            finally:
+                active -= 1
+
+        t0 = time.perf_counter()
+        for i, at in enumerate(offsets):
+            delay = t0 + at - time.perf_counter()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            active += 1
+            peak_in_flight = max(peak_in_flight, active)
+            task = asyncio.create_task(worker(i))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        if tasks:
+            await asyncio.gather(*list(tasks))
+        wall = time.perf_counter() - t0
+
+    busy_s = sum(float(r.get("latency_ms", 0.0) or 0.0) for r in results) / 1000.0
+    avg_in_flight = busy_s / wall if wall > 0 else 0.0
+    return summarize_level(
+        None,
+        results,
+        wall,
+        args.output_tokens,
+        slo_ttft_ms=getattr(args, "slo_ttft_ms", 0.0),
+        slo_tpot_ms=getattr(args, "slo_tpot_ms", 0.0),
+        load_mode="open",
+        request_rate_rps=rate_rps,
+        duration_s=args.duration,
+        arrival_process=args.arrival_process,
+        peak_in_flight=peak_in_flight,
+        avg_in_flight=avg_in_flight,
+    )
+
+
 def parse_concurrency(raw: str) -> list[int]:
     values = []
     for part in raw.split(","):
@@ -320,6 +425,24 @@ def parse_concurrency(raw: str) -> list[int]:
     return values
 
 
+def parse_request_rates(raw: str) -> list[float]:
+    values: list[float] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            value = float(part)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid request rate: {part!r}") from exc
+        if not math.isfinite(value) or value <= 0:
+            raise argparse.ArgumentTypeError("request rates must be finite and > 0")
+        values.append(value)
+    if not values:
+        raise argparse.ArgumentTypeError("--request-rate needs at least one value")
+    return values
+
+
 def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -328,7 +451,13 @@ def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
 
 
 async def run(args: argparse.Namespace) -> int:
-    args.concurrency_values = parse_concurrency(args.concurrency)
+    load_mode = getattr(args, "load_mode", "closed")
+    if load_mode == "open":
+        args.request_rate_values = parse_request_rates(args.request_rate)
+        args.concurrency_values = []
+    else:
+        args.concurrency_values = parse_concurrency(args.concurrency)
+        args.request_rate_values = []
 
     if args.warmup > 0:
         prompt = make_prompt(64, seed=args.seed, mode="shared", style=args.prompt_style)
@@ -348,7 +477,11 @@ async def run(args: argparse.Namespace) -> int:
         "prompt_style": args.prompt_style,
         "input_tokens_approx": args.input_tokens,
         "output_tokens": args.output_tokens,
-        "num_prompts": args.num_prompts,
+        "num_prompts": args.num_prompts if load_mode == "closed" else None,
+        "load_mode": load_mode,
+        "request_rates": args.request_rate_values,
+        "duration_s": args.duration if load_mode == "open" else None,
+        "arrival_process": args.arrival_process if load_mode == "open" else None,
         "seed": args.seed,
         "warmup": args.warmup,
         "slo_ttft_ms": args.slo_ttft_ms if args.slo_ttft_ms > 0 else None,
@@ -362,19 +495,35 @@ async def run(args: argparse.Namespace) -> int:
     }
 
     total_ok = 0
-    for idx, concurrency in enumerate(args.concurrency_values):
-        if idx > 0 and args.cooldown > 0:
-            await asyncio.sleep(args.cooldown)
-        level = await run_level(args, concurrency)
-        out["levels"].append(level)
-        total_ok += level["ok"]
-        print(
-            f"[{args.tag}] c={concurrency:<3} tps={level['output_tps']:<8} rps={level['rps']:<6} "
-            f"ttft_p50={level['ttft_p50_ms']:<7} ttft_p95={level['ttft_p95_ms']:<8} "
-            f"ttft_p99={level['ttft_p99_ms']:<8} tpot={level['tpot_p50_ms']:<6} "
-            f"ok={level['ok']}/{level['n']} fail={level['fail']}",
-            flush=True,
-        )
+    if load_mode == "open":
+        for idx, rate in enumerate(args.request_rate_values):
+            if idx > 0 and args.cooldown > 0:
+                await asyncio.sleep(args.cooldown)
+            level = await run_open_level(args, rate, idx)
+            out["levels"].append(level)
+            total_ok += level["ok"]
+            print(
+                f"[{args.tag}] r={rate:<6g} tps={level['output_tps']:<8} rps={level['rps']:<6} "
+                f"inflight_peak={level.get('peak_in_flight', 0):<3} "
+                f"ttft_p50={level['ttft_p50_ms']:<7} ttft_p95={level['ttft_p95_ms']:<8} "
+                f"ttft_p99={level['ttft_p99_ms']:<8} tpot={level['tpot_p50_ms']:<6} "
+                f"ok={level['ok']}/{level['n']} fail={level['fail']}",
+                flush=True,
+            )
+    else:
+        for idx, concurrency in enumerate(args.concurrency_values):
+            if idx > 0 and args.cooldown > 0:
+                await asyncio.sleep(args.cooldown)
+            level = await run_level(args, concurrency)
+            out["levels"].append(level)
+            total_ok += level["ok"]
+            print(
+                f"[{args.tag}] c={concurrency:<3} tps={level['output_tps']:<8} rps={level['rps']:<6} "
+                f"ttft_p50={level['ttft_p50_ms']:<7} ttft_p95={level['ttft_p95_ms']:<8} "
+                f"ttft_p99={level['ttft_p99_ms']:<8} tpot={level['tpot_p50_ms']:<6} "
+                f"ok={level['ok']}/{level['n']} fail={level['fail']}",
+                flush=True,
+            )
 
     if args.out:
         write_json_atomic(Path(args.out), out)
@@ -390,7 +539,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
     ap.add_argument("--model", required=True)
     ap.add_argument("--api-key", default=os.getenv("OPENAI_API_KEY", ""))
-    ap.add_argument("--concurrency", default="1,4,16,64")
+    ap.add_argument("--load-mode", choices=("closed", "open"), default="closed",
+                    help="closed-loop concurrency (default) or open-loop arrival rate")
+    ap.add_argument("--concurrency", default="1,4,16,64",
+                    help="closed-loop concurrency list, e.g. 1,4,16,64")
+    ap.add_argument("--request-rate", default="",
+                    help="open-loop target arrival rate(s) in req/s, comma-separated (e.g. 2,4,8)")
+    ap.add_argument("--duration", type=float, default=10.0,
+                    help="open-loop arrival window in seconds per rate level")
+    ap.add_argument("--arrival-process", choices=("constant", "poisson"), default="constant",
+                    help="open-loop arrival process")
     ap.add_argument("--num-prompts", type=int, default=32)
     ap.add_argument("--input-tokens", type=int, default=512)
     ap.add_argument("--output-tokens", type=int, default=256)
@@ -411,8 +569,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
-    if args.num_prompts <= 0 or args.input_tokens <= 0 or args.output_tokens <= 0:
-        raise SystemExit("--num-prompts, --input-tokens, --output-tokens must be > 0")
+    if args.input_tokens <= 0 or args.output_tokens <= 0:
+        raise SystemExit("--input-tokens and --output-tokens must be > 0")
+    if args.load_mode == "closed" and args.num_prompts <= 0:
+        raise SystemExit("--num-prompts must be > 0")
+    if args.load_mode == "open":
+        if not args.request_rate.strip():
+            raise SystemExit("--load-mode open requires --request-rate, e.g. --request-rate 2,4,8")
+        try:
+            parse_request_rates(args.request_rate)
+        except argparse.ArgumentTypeError as exc:
+            raise SystemExit(str(exc)) from exc
+        if args.duration <= 0:
+            raise SystemExit("--duration must be > 0 in open mode")
     if args.timeout <= 0:
         raise SystemExit("--timeout must be > 0")
     if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0:
