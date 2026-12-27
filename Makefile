@@ -1,4 +1,4 @@
-.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-soak dry-run gate gate-example
+.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-soak dry-run gate gate-example
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -23,6 +23,9 @@ mock-tool-loop:
 
 mock-tool-delay:
 	MOCK=1 PROMPT_FILE=examples/tool_loop_delay_sample.jsonl MAX_TOOL_ROUNDS=2 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-delay PORT=18015 bash run_all.sh
+
+mock-tool-jitter:
+	MOCK=1 PROMPT_FILE=examples/tool_loop_delay_sample.jsonl MAX_TOOL_ROUNDS=2 TOOL_DELAY_JITTER_MS=5 TOOL_EXEC_MODE=sequential SEED=7 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-jitter PORT=18016 bash run_all.sh
 
 mock-soak:
 	MOCK=1 CONCURRENCY="1,2" SOAK_SECONDS=1 BUCKET_SECONDS=0.5 MOCK_PREFILL_MS=10 MOCK_TOKEN_MS=1 METRICS_URL=http://127.0.0.1:18012/metrics METRICS_INTERVAL=0.1 RESULTS_DIR=results/mock-soak PORT=18012 bash run_all.sh

@@ -14,6 +14,8 @@
 #   PROMPT_FILE=examples/replay_sample.jsonl  (optional JSONL workload replay; records may carry tools/tool_choice/tool_results; overrides synthetic prompts)
 #   MAX_TOOL_ROUNDS=1  (>1 feeds canned tool_results back after tool_calls and continues up to N rounds per prompt)
 #   TOOL_DELAY_MS=0  (simulated tool execution delay in ms between tool-loop rounds; record tool_delays overrides)
+#   TOOL_DELAY_JITTER_MS=0  (uniform +/- ms jitter around each simulated tool delay, deterministic per request from SEED)
+#   TOOL_EXEC_MODE=parallel|sequential  (multiple tool calls in one assistant turn: max delay or sum of delays)
 #   LOAD_MODE=closed|open  REQUEST_RATES="2,4,8"  DURATION=5  ARRIVAL_PROCESS=constant|poisson
 #   SOAK_SECONDS=0  (closed mode: if > 0, run each concurrency level for this many seconds instead of NUM_PROMPTS)
 #   BUCKET_SECONDS=0  (if > 0, emit per-bucket series + stability stats; works in closed and open modes)
@@ -47,6 +49,9 @@ ARRIVAL_PROCESS="${ARRIVAL_PROCESS:-constant}"
 PROMPT_FILE="${PROMPT_FILE:-}"
 MAX_TOOL_ROUNDS="${MAX_TOOL_ROUNDS:-1}"
 TOOL_DELAY_MS="${TOOL_DELAY_MS:-0}"
+TOOL_DELAY_JITTER_MS="${TOOL_DELAY_JITTER_MS:-0}"
+TOOL_EXEC_MODE="${TOOL_EXEC_MODE:-parallel}"
+SEED="${SEED:-1234}"
 SOAK_SECONDS="${SOAK_SECONDS:-0}"
 BUCKET_SECONDS="${BUCKET_SECONDS:-0}"
 METRICS_URL="${METRICS_URL:-}"
@@ -157,7 +162,7 @@ for tp in $TPS; do
       --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS"
       --warmup "$WARMUP" --cooldown "$COOLDOWN" --prompt-mode "$PROMPT_MODE"
       --prompt-style "$PROMPT_STYLE" --slo-ttft-ms "$SLO_TTFT_MS" --slo-tpot-ms "$SLO_TPOT_MS"
-      --tag "$tag" --out "$out"
+      --seed "$SEED" --tag "$tag" --out "$out"
     )
     if [[ -n "$PROMPT_FILE" ]]; then
       bench_args+=(--prompt-file "$PROMPT_FILE")
@@ -167,6 +172,12 @@ for tp in $TPS; do
     fi
     if [[ "$TOOL_DELAY_MS" != "0" ]]; then
       bench_args+=(--tool-delay-ms "$TOOL_DELAY_MS")
+    fi
+    if [[ "$TOOL_DELAY_JITTER_MS" != "0" ]]; then
+      bench_args+=(--tool-delay-jitter-ms "$TOOL_DELAY_JITTER_MS")
+    fi
+    if [[ "$TOOL_EXEC_MODE" != "parallel" ]]; then
+      bench_args+=(--tool-exec-mode "$TOOL_EXEC_MODE")
     fi
     if [[ "$BUCKET_SECONDS" != "0" ]]; then
       bench_args+=(--bucket-seconds "$BUCKET_SECONDS")
