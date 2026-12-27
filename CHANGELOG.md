@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.7.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 可选 Prometheus 服务端指标采样：`--metrics-url` 与 `--metrics-interval`（默认 1.0s）在每档开始前、运行中与结束后抓取 vLLM `/metrics`；只保留识别到的 vLLM 指标并按标签求和，输出 `levels[].server_metrics`（`samples`、`elapsed_s`、`counters`、`rates`、`prefix_cache_hit_rate`、`gauges`、`warnings`）。抓取失败不中断压测；计数器重置时差值置 null 并告警。schema 升至 `2.5`，顶层记录 `metrics_url` / `metrics_interval`。
+- `analyze.py`：存在服务端指标时追加第 7 节 `Server metrics (vLLM Prometheus)`（samples、prompt tok/s、gen tok/s、req/s、cache hit、KV cache max、running max、waiting max、preemptions），summary runs 增加 `metrics_url`、`metrics_interval`、`server_metrics`。
+- `gate.py`：候选档带 `stability` 时追加 soak 稳定性检查——`output_tps_drift_pct` 不低于 `-max_output_tps_drift_pct`（默认 15%）、`ttft_p95_drift_pct` 不高于 `--max-ttft-p95-drift-pct`（默认 25%）、可选 `--max-output-tps-cv-pct`、`--max-stability-error-rate`（默认 0.01）与可选 `--min-stability-slo-attainment`；无 stability 的短测/旧结果自动跳过。gate JSON schema 升至 `1.1`。
+- `tools/mock_server.py` 暴露 vLLM 风格 `/metrics`（running/waiting、gpu cache usage、prompt/generation tokens、success、prefix cache queries/hits），用于 CPU 冒烟。
+- `run_all.sh` 支持 `METRICS_URL` / `METRICS_INTERVAL`；`make mock-soak` 与 CI soak 步骤启用 mock metrics；CI 门禁冒烟增加 soak 稳定性门禁校验。
+- 测试增至 31 项（Linux 31 passed）：新增 Prometheus 解析与服务端指标汇总（含计数器重置）、报告第 7 节与 summary、gate 稳定性通过/失败检查，soak mock 端到端加入 metrics 采样与断言。
+
 ## v0.6.0 — 2026-12-27
 
 ### Added
