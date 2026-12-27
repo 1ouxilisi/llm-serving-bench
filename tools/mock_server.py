@@ -28,7 +28,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-app = FastAPI(title="llm-serving-bench mock server", version="2.0")
+app = FastAPI(title="llm-serving-bench mock server", version="2.1")
 
 _METRICS: dict[str, int] = {
     "prompt_tokens": 0,
@@ -81,6 +81,24 @@ async def metrics() -> PlainTextResponse:
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
 
 
+def _split_args(args: str, n: int) -> list[str]:
+    """Split a tool-call arguments string into ``n`` streamed fragments."""
+    if n <= 0:
+        return []
+    if n >= len(args):
+        return [ch for ch in args] + [""] * (n - len(args))
+    cuts = [round(i * len(args) / n) for i in range(n + 1)]
+    return [args[cuts[i]:cuts[i + 1]] for i in range(n)]
+
+
+def _tool_name(tools: list[Any]) -> str:
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"]:
+            return fn["name"]
+    return "mock_tool"
+
+
 @app.post("/v1/chat/completions")
 async def chat(req: Request):
     try:
@@ -95,6 +113,10 @@ async def chat(req: Request):
     model = str(body.get("model") or "mock")
     stream = bool(body.get("stream", False))
     created = int(time.time())
+    tools = body.get("tools") if isinstance(body.get("tools"), list) else []
+    use_tools = bool(tools) and body.get("tool_choice") != "none"
+    fn_name = _tool_name(tools) if use_tools else ""
+    args_parts = _split_args(json.dumps({"query": "mock", "limit": n}, separators=(",", ":")), n) if use_tools else []
     global _IN_FLIGHT
     _IN_FLIGHT += 1
     _METRICS["prompt_tokens"] += prompt_tokens
@@ -105,12 +127,26 @@ async def chat(req: Request):
         _METRICS["generation_tokens"] += n
         _METRICS["success"] += 1
         _IN_FLIGHT = max(0, _IN_FLIGHT - 1)
+        if use_tools:
+            message: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "call_mock_0",
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": "".join(args_parts)},
+                }],
+            }
+            finish = "tool_calls"
+        else:
+            message = {"role": "assistant", "content": "x" * n}
+            finish = "length"
         return {
             "id": "mock-chatcmpl",
             "object": "chat.completion",
             "created": created,
             "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "x" * n}, "finish_reason": "length"}],
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": n, "total_tokens": prompt_tokens + n},
         }
 
@@ -118,13 +154,22 @@ async def chat(req: Request):
         global _IN_FLIGHT
         try:
             await asyncio.sleep(_prefill_s())
-            for _ in range(n):
+            for i in range(n):
+                if use_tools:
+                    fn: dict[str, Any] = {"arguments": args_parts[i]}
+                    tc: dict[str, Any] = {"index": 0, "type": "function", "function": fn}
+                    if i == 0:
+                        tc["id"] = "call_mock_0"
+                        fn["name"] = fn_name
+                    delta: dict[str, Any] = {"tool_calls": [tc]}
+                else:
+                    delta = {"content": "x"}
                 chunk = {
                     "id": "mock-chatcmpl",
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": model,
-                    "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}],
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 }
                 yield f"data: {json.dumps(chunk)}\n\n"
                 await asyncio.sleep(_token_s())
@@ -133,7 +178,7 @@ async def chat(req: Request):
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if use_tools else "length"}],
                 "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": n, "total_tokens": prompt_tokens + n},
             }
             yield f"data: {json.dumps(last)}\n\n"
