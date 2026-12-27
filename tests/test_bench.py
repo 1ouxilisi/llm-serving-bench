@@ -770,7 +770,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.8"
+        assert data["schema_version"] == "2.9"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -914,7 +914,7 @@ def test_gate_missing_concurrency_and_cli(tmp_path):
 def test_report_tables_and_cache_delta():
     runs = [
         _fake_run("tp1_cache_off", [_level(1, 100.0, 400.0), _level(4, 300.0, 900.0)]),
-        _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0), _level(4, 320.0, 500.0)]),
+        _fake_run("tp1_cache_on", [_level(1, 100.0, 400.0), _level(4, 300.0, 900.0)]),
         _fake_run("tp2_cache_on", [_level(1, 150.0, 220.0), _level(4, 500.0, 520.0)]),
     ]
     report, summary = analyze.build_report(runs)
@@ -1013,7 +1013,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.8"
+        assert data["schema_version"] == "2.9"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -1069,7 +1069,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.8"
+        assert data["schema_version"] == "2.9"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -1123,7 +1123,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.8"
+        assert data["schema_version"] == "2.9"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
@@ -1209,7 +1209,7 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.8"
+        assert data["schema_version"] == "2.9"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "tool_replay_sample.jsonl"
@@ -1274,6 +1274,61 @@ def test_load_prompt_file_tool_results_validation(tmp_path):
             bench.load_prompt_file(bad)
 
 
+def test_load_prompt_file_tool_delays_validation(tmp_path):
+    tool = {"type": "function", "function": {"name": "get_weather"}}
+    path = tmp_path / "tool_delays.jsonl"
+    row = {"prompt": "weather?", "tools": [tool], "tool_results": {"get_weather": "ok"},
+           "tool_delays": {"get_weather": 25.5}}
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    loaded, meta = bench.load_prompt_file(path)
+    assert meta["tool_records"] == 1 and meta["tool_result_records"] == 1
+    assert meta["tool_delay_records"] == 1
+    assert loaded[0]["tool_delays"] == {"get_weather": 25.5}
+    ns = argparse.Namespace(prompt_records=loaded, output_tokens=32)
+    spec = bench.request_for_index(ns, 0)
+    assert spec["tool_delays"] == {"get_weather": 25.5}
+    plain = bench.request_for_index(argparse.Namespace(
+        output_tokens=8, input_tokens=16, seed=1, prompt_mode="shared", prompt_style="words"), 0)
+    assert plain["tool_delays"] is None
+
+    bad_lines = (
+        '{"prompt": "x", "tool_delays": {"get_weather": 10}}',
+        '{"prompt": "x", "tools": [{"type": "function"}], "tool_delays": []}',
+        '{"prompt": "x", "tools": [{"type": "function"}], "tool_delays": {"get_weather": -1}}',
+        '{"prompt": "x", "tools": [{"type": "function"}], "tool_delays": {"get_weather": true}}',
+        '{"prompt": "x", "tools": [{"type": "function"}], "tool_delays": {"get_weather": "10"}}',
+        '{"prompt": "x", "tools": [{"type": "function"}], "tool_delays": {"": 5}}',
+    )
+    for bad_line in bad_lines:
+        bad = tmp_path / "bad_delays.jsonl"
+        bad.write_text(bad_line + "\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            bench.load_prompt_file(bad)
+
+
+def test_tool_round_wait_helper_and_delay_summary():
+    calls = {0: {"name": "a", "arguments": "{}"}, 1: {"name": "b", "arguments": "{}"}}
+    assert bench._tool_round_wait_ms(calls, {"a": 50, "b": 120}, 0) == 120.0
+    assert bench._tool_round_wait_ms(calls, {"a": 50}, 25) == 50.0
+    assert bench._tool_round_wait_ms({0: {"name": "unknown"}}, {"a": 50}, 25) == 25.0
+    assert bench._tool_round_wait_ms(calls, None, 15) == 15.0
+    assert bench._tool_round_wait_ms({}, {"a": 10}, 5) == 0.0
+
+    def _ok(wait: float, model_lat: float, model_tpot: float) -> dict:
+        return {"ok": True, "ttft_ms": 100.0, "tpot_ms": 2.0, "latency_ms": wait + model_lat,
+                "model_latency_ms": model_lat, "tool_wait_ms": wait, "model_tpot_ms": model_tpot,
+                "tokens": 30, "rounds": 2, "tool_calls": 1}
+
+    s = bench.summarize_level(1, [_ok(80.0, 220.0, 5.0), _ok(30.0, 180.0, 4.0)], 1.0, 16)
+    assert s["avg_tool_wait_ms"] == 55.0
+    assert s["avg_model_latency_ms"] == 200.0
+    assert s["avg_model_tpot_ms"] == 4.5
+    legacy = bench.summarize_level(1, [{"ok": True, "ttft_ms": 1.0, "tpot_ms": 1.0,
+                                        "latency_ms": 2.0, "tokens": 1}], 1.0, 8)
+    assert legacy["avg_tool_wait_ms"] == 0.0 and legacy["avg_model_latency_ms"] == 2.0
+    assert legacy["avg_model_tpot_ms"] is None
+
+
 def test_merge_tool_call_delta_accumulates_fragments():
     acc: dict[int, dict[str, str]] = {}
     bench._merge_tool_call_delta(acc, {})
@@ -1327,6 +1382,82 @@ def test_report_rounds_column_for_tool_loop():
     assert "rounds @peak" not in plain_report
 
 
+def test_report_tool_wait_column_and_delay_metadata():
+    run = _fake_run("delay_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    run["tool_delay_ms"] = 10.0
+    run["levels"][0].update({"tool_call_requests": 8, "tool_call_rate": 1.0, "avg_tool_calls": 1.0,
+                             "tool_loop_requests": 8, "avg_rounds": 2.0, "avg_tool_wait_ms": 55.0,
+                             "avg_model_latency_ms": 200.0})
+    report, summary = analyze.build_report([run])
+    header = [ln for ln in report.splitlines() if ln.startswith("| tag |")][0]
+    assert header.endswith("| tool calls @peak | rounds @peak | tool wait @peak |")
+    row = [ln for ln in report.splitlines() if ln.startswith("| delay_tp1_cache_on |")][0]
+    assert row.endswith("| 100.0% | 2.00 | 55.0 ms |")
+    assert summary["runs"][0]["tool_delay_ms"] == 10.0
+    assert summary["runs"][0]["peak"]["avg_tool_wait_ms"] == 55.0
+    plain = _fake_run("plain_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    plain_report, _ = analyze.build_report([plain])
+    assert "tool wait @peak" not in plain_report
+
+
+def test_end_to_end_mock_tool_delay_replay(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "0"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "tool_delay.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--prompt-file", str(ROOT / "examples" / "tool_loop_delay_sample.jsonl"),
+             "--max-tool-rounds", "2", "--tool-delay-ms", "10",
+             "--concurrency", "1", "--num-prompts", "4", "--output-tokens", "16",
+             "--warmup", "0", "--tag", "mock_tool_delay_tp1_cache_on", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.9"
+        assert data["max_tool_rounds"] == 2 and data["tool_delay_ms"] == 10.0
+        pf = data["prompt_file"]
+        assert pf["records"] == 2 and pf["tool_records"] == 2
+        assert pf["tool_result_records"] == 2 and pf["tool_delay_records"] == 2
+        level = data["levels"][0]
+        assert level["ok"] == 4 and level["fail"] == 0
+        assert level["avg_rounds"] == 2.0 and level["tool_loop_requests"] == 4
+        assert level["avg_tool_wait_ms"] == 55.0
+        assert level["avg_model_latency_ms"] > 0
+        assert level["avg_model_latency_ms"] < level["avg_tool_wait_ms"] + level["avg_model_latency_ms"]
+        assert level["wall_s"] >= 0.2
+        assert level["errors_sample"] == []
+
+        report_path = tmp_path / "report.md"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+             "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        report = report_path.read_text(encoding="utf-8")
+        assert "tool wait @peak" in report and "55.0 ms" in report
+        summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+        assert summary["runs"][0]["tool_delay_ms"] == 10.0
+        assert summary["runs"][0]["peak"]["avg_tool_wait_ms"] == 55.0
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
 def test_end_to_end_mock_tool_loop_replay(tmp_path):
     port = _free_port()
     env = os.environ.copy()
@@ -1351,7 +1482,7 @@ def test_end_to_end_mock_tool_loop_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.8"
+        assert data["schema_version"] == "2.9"
         assert data["max_tool_rounds"] == 3
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["multi_turn_records"] == 1
