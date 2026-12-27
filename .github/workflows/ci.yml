@@ -173,4 +173,5 @@ jobs:
             --baseline results/mock-ci-truncated/mock_tp1_cache_on.json \
             --candidate results/mock-ci-truncated/mock_tp1_cache_on.json \
             --max-error-rate 0.5 --max-retry-rate 0.5 --max-truncated-rate 0.5 \
+            --max-itl-p95-ms 100000 --max-itl-max-ms 100000 \
             --out results/mock-ci-truncated/gate.md --json-out results/mock-ci-truncated/gate.json
