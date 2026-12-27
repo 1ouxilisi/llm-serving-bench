@@ -10,6 +10,7 @@ Tables:
   2. TP scaling        : speedup vs TP=1 within the same cache setting
   3. Prefix caching    : cache on vs off at the lowest common concurrency + peak tok/s
   4. Concurrency curve : every tag x concurrency (tok/s / TTFT p95)
+  5. SLO attainment    : optional, when bench.py ran with --slo-ttft-ms/--slo-tpot-ms
 """
 from __future__ import annotations
 
@@ -107,12 +108,13 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         return "\n".join(lines), {"generated_at": generated, "runs": []}
 
     # 1. Run summary
-    lines.extend([
-        "## 1. Run summary",
-        "",
-        "| tag | model | prompt mode/style | peak output tok/s | tok/s/stream @peak | avg out tok @peak | at c | TTFT p95 @peak | TPOT p50 @peak | error rate @peak |",
-        "|---|---|---|---|---|---|---|---|---|---|",
-    ])
+    has_slo = any(peak_level(r).get("slo_attainment") is not None for r in runs)
+    header = "| tag | model | prompt mode/style | peak output tok/s | tok/s/stream @peak | avg out tok @peak | at c | TTFT p95 @peak | TPOT p50 @peak | error rate @peak |"
+    divider = "|---|---|---|---|---|---|---|---|---|---|"
+    if has_slo:
+        header += " SLO attain @peak | goodput rps @peak |"
+        divider += "---|---|"
+    lines.extend(["## 1. Run summary", "", header, divider])
     run_summaries = []
     for r in runs:
         peak = peak_level(r)
@@ -129,6 +131,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "input_tokens": r.get("input_tokens_approx"),
             "output_tokens": r.get("output_tokens"),
             "num_prompts": r.get("num_prompts"),
+            "slo_ttft_ms": r.get("slo_ttft_ms"),
+            "slo_tpot_ms": r.get("slo_tpot_ms"),
             "peak": peak,
         }
         run_summaries.append(summary)
@@ -139,11 +143,18 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         err_txt = f"{err * 100:.1f}%" if isinstance(err, (int, float)) else "n/a"
         peak_c = peak.get("concurrency") or 0
         per_stream = round(float(peak.get("output_tps", 0) or 0) / peak_c, 1) if peak_c else 0.0
-        lines.append(
+        row = (
             f"| {tag} | {r.get('model', '-')} | {r.get('prompt_mode', 'shared')}/{r.get('prompt_style', 'words')} | "
             f"{peak.get('output_tps', 0)} | {per_stream} | {peak.get('avg_output_tokens', '-')} | {peak.get('concurrency', '-')} | "
             f"{peak.get('ttft_p95_ms', 0)} ms | {peak.get('tpot_p50_ms', 0)} ms | {err_txt} |"
         )
+        if has_slo:
+            slo_val = peak.get("slo_attainment")
+            goodput_val = peak.get("goodput_rps")
+            slo_txt = f"{float(slo_val) * 100:.1f}%" if isinstance(slo_val, (int, float)) else "n/a"
+            goodput_txt = f"{float(goodput_val):.2f}" if isinstance(goodput_val, (int, float)) else "n/a"
+            row += f" {slo_txt} | {goodput_txt} |"
+        lines.append(row)
     lines.append("")
 
     # 2. TP scaling
@@ -257,6 +268,35 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                 cells.append(f"{lv.get('output_tps', 0)} / {lv.get('ttft_p95_ms', 0)} ms{suffix}")
         lines.append(f"| {r.get('tag', '-')} | " + " | ".join(cells) + " |")
     lines.append("")
+
+    # 5. SLO attainment (optional)
+    slo_runs = [
+        r for r in runs
+        if any(lv.get("slo_attainment") is not None for lv in r.get("levels", []))
+    ]
+    if slo_runs:
+        lines.extend([
+            "## 5. SLO attainment & goodput",
+            "",
+            "> SLO attainment = SLO-meeting requests / all requests; goodput = SLO-meeting successful requests per wall-clock second.",
+            "",
+            "| tag | concurrency | SLO limits | goodput rps | SLO attainment |",
+            "|---|---|---|---|---|",
+        ])
+        for r in slo_runs:
+            for lv in sorted(r.get("levels", []), key=lambda x: int(x.get("concurrency", 0))):
+                if lv.get("slo_attainment") is None:
+                    continue
+                limits = []
+                if lv.get("slo_ttft_ms") is not None:
+                    limits.append(f"TTFT <= {lv['slo_ttft_ms']:g} ms")
+                if lv.get("slo_tpot_ms") is not None:
+                    limits.append(f"TPOT <= {lv['slo_tpot_ms']:g} ms")
+                lines.append(
+                    f"| {r.get('tag', '-')} | {lv.get('concurrency', '-')} | {', '.join(limits) or '-'} | "
+                    f"{lv.get('goodput_rps', 0)} | {float(lv.get('slo_attainment', 0)) * 100:.1f}% |"
+                )
+        lines.append("")
 
     summary = {
         "generated_at": generated,

@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Regression gate for raw llm-serving-bench JSON results.
+
+Compares a candidate run against a baseline at each common concurrency level:
+  * throughput drop (output tok/s)
+  * TTFT p95 increase
+  * TPOT p95 increase
+  * candidate error rate ceiling
+  * optional SLO attainment drop when both runs used --slo-ttft-ms/--slo-tpot-ms
+
+Exit codes:
+  0 = pass
+  2 = regression or missing concurrency coverage
+  1 = invalid input
+
+Usage:
+  python gate.py --baseline results/base/tp1_cache_on.json \
+      --candidate results/cand/tp1_cache_on.json \
+      --max-tps-drop-pct 10 --max-ttft-increase-pct 20 --max-tpot-increase-pct 20 \
+      --max-error-rate 0.01 --out gate.md --json-out gate.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+METRIC_LABELS = {
+    "output_tps": "output tok/s",
+    "ttft_p95_ms": "TTFT p95 ms",
+    "tpot_p95_ms": "TPOT p95 ms",
+    "error_rate": "error rate",
+    "slo_attainment": "SLO attainment",
+}
+
+
+def level_map(run: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    out: dict[int, dict[str, Any]] = {}
+    for lv in run.get("levels") or []:
+        try:
+            out[int(lv.get("concurrency", 0))] = lv
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def load_run(path: str | Path) -> dict[str, Any]:
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("levels"), list) or not data["levels"]:
+        raise ValueError(f"{p} is not a raw bench.py result (missing non-empty 'levels')")
+    return data
+
+
+def pct_change(base: float, cand: float) -> float | None:
+    if base == 0:
+        return None
+    return (cand - base) / base * 100.0
+
+
+def _check(
+    metric: str,
+    baseline: float,
+    candidate: float,
+    *,
+    passed: bool,
+    detail: str,
+    delta_pct: float | None = None,
+    delta_pp: float | None = None,
+    threshold: float | None = None,
+) -> dict[str, Any]:
+    return {
+        "metric": metric,
+        "baseline": round(float(baseline), 4),
+        "candidate": round(float(candidate), 4),
+        "delta_pct": None if delta_pct is None else round(delta_pct, 2),
+        "delta_pp": None if delta_pp is None else round(delta_pp, 2),
+        "threshold": threshold,
+        "passed": bool(passed),
+        "detail": detail,
+    }
+
+
+def evaluate_gate(
+    base_run: dict[str, Any],
+    cand_run: dict[str, Any],
+    *,
+    max_tps_drop_pct: float = 10.0,
+    max_ttft_increase_pct: float = 20.0,
+    max_tpot_increase_pct: float = 20.0,
+    max_error_rate: float = 0.01,
+    max_slo_drop_points: float | None = None,
+    allow_missing: bool = False,
+    baseline_path: str = "",
+    candidate_path: str = "",
+) -> dict[str, Any]:
+    base_map = level_map(base_run)
+    cand_map = level_map(cand_run)
+    common = sorted(set(base_map) & set(cand_map))
+    missing_in_candidate = sorted(set(base_map) - set(cand_map))
+    missing_in_baseline = sorted(set(cand_map) - set(base_map))
+
+    levels: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    for c in common:
+        b = base_map[c]
+        k = cand_map[c]
+        checks: list[dict[str, Any]] = []
+
+        # Throughput: lower is worse.
+        b_tps = float(b.get("output_tps", 0.0) or 0.0)
+        k_tps = float(k.get("output_tps", 0.0) or 0.0)
+        d_tps = pct_change(b_tps, k_tps)
+        if d_tps is None:
+            tps_check = _check(
+                "output_tps", b_tps, k_tps, passed=False,
+                detail="baseline output_tps is 0; cannot compute throughput regression",
+                threshold=max_tps_drop_pct,
+            )
+        else:
+            drop_pct = -d_tps
+            tps_pass = drop_pct <= max_tps_drop_pct
+            detail = (
+                f"drop {drop_pct:.1f}% > allowed {max_tps_drop_pct:.1f}%"
+                if not tps_pass
+                else f"drop {max(drop_pct, 0.0):.1f}% <= allowed {max_tps_drop_pct:.1f}%"
+            )
+            tps_check = _check(
+                "output_tps", b_tps, k_tps, passed=tps_pass, detail=detail,
+                delta_pct=d_tps, threshold=max_tps_drop_pct,
+            )
+        checks.append(tps_check)
+
+        # TTFT p95: higher is worse.
+        b_ttft = float(b.get("ttft_p95_ms", 0.0) or 0.0)
+        k_ttft = float(k.get("ttft_p95_ms", 0.0) or 0.0)
+        d_ttft = pct_change(b_ttft, k_ttft)
+        if d_ttft is None:
+            ttft_check = _check(
+                "ttft_p95_ms", b_ttft, k_ttft, passed=False,
+                detail="baseline TTFT p95 is 0; cannot compute latency regression",
+                threshold=max_ttft_increase_pct,
+            )
+        else:
+            ttft_pass = d_ttft <= max_ttft_increase_pct
+            detail = (
+                f"increase {d_ttft:.1f}% > allowed {max_ttft_increase_pct:.1f}%"
+                if not ttft_pass
+                else f"increase {d_ttft:.1f}% <= allowed {max_ttft_increase_pct:.1f}%"
+            )
+            ttft_check = _check(
+                "ttft_p95_ms", b_ttft, k_ttft, passed=ttft_pass, detail=detail,
+                delta_pct=d_ttft, threshold=max_ttft_increase_pct,
+            )
+        checks.append(ttft_check)
+
+        # TPOT p95: higher is worse.
+        b_tpot = float(b.get("tpot_p95_ms", 0.0) or 0.0)
+        k_tpot = float(k.get("tpot_p95_ms", 0.0) or 0.0)
+        d_tpot = pct_change(b_tpot, k_tpot)
+        if d_tpot is None:
+            tpot_check = _check(
+                "tpot_p95_ms", b_tpot, k_tpot, passed=False,
+                detail="baseline TPOT p95 is 0; cannot compute latency regression",
+                threshold=max_tpot_increase_pct,
+            )
+        else:
+            tpot_pass = d_tpot <= max_tpot_increase_pct
+            detail = (
+                f"increase {d_tpot:.1f}% > allowed {max_tpot_increase_pct:.1f}%"
+                if not tpot_pass
+                else f"increase {d_tpot:.1f}% <= allowed {max_tpot_increase_pct:.1f}%"
+            )
+            tpot_check = _check(
+                "tpot_p95_ms", b_tpot, k_tpot, passed=tpot_pass, detail=detail,
+                delta_pct=d_tpot, threshold=max_tpot_increase_pct,
+            )
+        checks.append(tpot_check)
+
+        # Error rate: candidate absolute ceiling.
+        b_err = float(b.get("error_rate", 0.0) or 0.0)
+        k_err = float(k.get("error_rate", 0.0) or 0.0)
+        err_pass = k_err <= max_error_rate
+        err_detail = (
+            f"{k_err * 100:.2f}% > allowed {max_error_rate * 100:.2f}%"
+            if not err_pass
+            else f"{k_err * 100:.2f}% <= allowed {max_error_rate * 100:.2f}%"
+        )
+        checks.append(_check(
+            "error_rate", b_err, k_err, passed=err_pass, detail=err_detail,
+            delta_pp=(k_err - b_err) * 100.0, threshold=max_error_rate,
+        ))
+
+        # SLO attainment: lower is worse (only if both runs reported SLO metrics).
+        b_slo = b.get("slo_attainment")
+        k_slo = k.get("slo_attainment")
+        if max_slo_drop_points is not None and isinstance(b_slo, (int, float)) and isinstance(k_slo, (int, float)):
+            slo_drop_pp = (float(b_slo) - float(k_slo)) * 100.0
+            slo_pass = slo_drop_pp <= max_slo_drop_points
+            slo_detail = (
+                f"drop {slo_drop_pp:.1f}pp > allowed {max_slo_drop_points:.1f}pp"
+                if not slo_pass
+                else f"drop {max(slo_drop_pp, 0.0):.1f}pp <= allowed {max_slo_drop_points:.1f}pp"
+            )
+            checks.append(_check(
+                "slo_attainment", float(b_slo), float(k_slo), passed=slo_pass,
+                detail=slo_detail, delta_pp=(float(k_slo) - float(b_slo)) * 100.0,
+                threshold=max_slo_drop_points,
+            ))
+
+        level_pass = all(ch["passed"] for ch in checks)
+        levels.append({"concurrency": c, "passed": level_pass, "checks": checks})
+        for ch in checks:
+            if not ch["passed"]:
+                failures.append({
+                    "concurrency": c,
+                    "metric": ch["metric"],
+                    "detail": ch["detail"],
+                })
+
+    if not common:
+        failures.append({"concurrency": None, "metric": "coverage", "detail": "no common concurrency levels"})
+    if missing_in_candidate and not allow_missing:
+        for c in missing_in_candidate:
+            failures.append({
+                "concurrency": c,
+                "metric": "coverage",
+                "detail": "concurrency level missing in candidate",
+            })
+    if missing_in_baseline:
+        for c in missing_in_baseline:
+            failures.append({
+                "concurrency": c,
+                "metric": "coverage",
+                "detail": "concurrency level missing in baseline",
+            })
+
+    thresholds = {
+        "max_tps_drop_pct": max_tps_drop_pct,
+        "max_ttft_increase_pct": max_ttft_increase_pct,
+        "max_tpot_increase_pct": max_tpot_increase_pct,
+        "max_error_rate": max_error_rate,
+        "max_slo_drop_points": max_slo_drop_points,
+        "allow_missing": allow_missing,
+    }
+    return {
+        "schema_version": "1.0",
+        "baseline": {
+            "path": baseline_path,
+            "tag": base_run.get("tag"),
+            "model": base_run.get("model"),
+            "created_at": base_run.get("created_at"),
+        },
+        "candidate": {
+            "path": candidate_path,
+            "tag": cand_run.get("tag"),
+            "model": cand_run.get("model"),
+            "created_at": cand_run.get("created_at"),
+        },
+        "thresholds": thresholds,
+        "passed": not failures,
+        "levels": levels,
+        "missing_in_candidate": missing_in_candidate,
+        "missing_in_baseline": missing_in_baseline,
+        "failures": failures,
+    }
+
+
+def _fmt_value(metric: str, value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return "n/a"
+    if metric in ("error_rate", "slo_attainment"):
+        return f"{value * 100:.2f}%"
+    if metric == "output_tps":
+        return f"{value:.1f}"
+    return f"{value:.2f}"
+
+
+def _fmt_delta(metric: str, ch: dict[str, Any]) -> str:
+    if metric in ("error_rate", "slo_attainment"):
+        d = ch.get("delta_pp")
+        if d is None:
+            return "-"
+        return f"{d:+.2f}pp"
+    d = ch.get("delta_pct")
+    if d is None:
+        return "-"
+    return f"{d:+.1f}%"
+
+
+def _fmt_threshold(metric: str, threshold: Any) -> str:
+    if not isinstance(threshold, (int, float)):
+        return "n/a"
+    if metric == "output_tps":
+        return f"drop <= {threshold:.1f}%"
+    if metric in ("ttft_p95_ms", "tpot_p95_ms"):
+        return f"increase <= {threshold:.1f}%"
+    if metric == "error_rate":
+        return f"{threshold * 100:.2f}% max"
+    if metric == "slo_attainment":
+        return f"drop <= {threshold:.1f}pp"
+    return str(threshold)
+
+
+def render_markdown(result: dict[str, Any]) -> str:
+    b = result["baseline"]
+    c = result["candidate"]
+    th = result["thresholds"]
+    status = "PASS" if result["passed"] else "FAIL"
+    lines = [
+        "# LLM Serving Regression Gate",
+        "",
+        f"- **Result: {status}**",
+        f"- Baseline: `{b.get('tag') or '-'}` · model `{b.get('model') or '-'}` · `{b.get('path') or '-'}`",
+        f"- Candidate: `{c.get('tag') or '-'}` · model `{c.get('model') or '-'}` · `{c.get('path') or '-'}`",
+        (
+            f"- Thresholds: throughput drop <= {th['max_tps_drop_pct']:.1f}%; "
+            f"TTFT p95 increase <= {th['max_ttft_increase_pct']:.1f}%; "
+            f"TPOT p95 increase <= {th['max_tpot_increase_pct']:.1f}%; "
+            f"candidate error rate <= {th['max_error_rate'] * 100:.2f}%"
+        ),
+    ]
+    if th.get("max_slo_drop_points") is not None:
+        lines[-1] += f"; SLO attainment drop <= {th['max_slo_drop_points']:.1f}pp"
+    lines.append("")
+
+    if result["levels"]:
+        lines.extend([
+            "| concurrency | metric | baseline | candidate | delta | threshold | result |",
+            "|---|---|---|---|---|---|---|",
+        ])
+        for lv in result["levels"]:
+            for ch in lv["checks"]:
+                metric = ch["metric"]
+                lines.append(
+                    f"| c={lv['concurrency']} | {METRIC_LABELS.get(metric, metric)} | "
+                    f"{_fmt_value(metric, ch['baseline'])} | {_fmt_value(metric, ch['candidate'])} | "
+                    f"{_fmt_delta(metric, ch)} | {_fmt_threshold(metric, ch['threshold'])} | "
+                    f"{'PASS' if ch['passed'] else 'FAIL'} |"
+                )
+        lines.append("")
+    else:
+        lines.extend(["No common concurrency levels to compare.", ""])
+
+    if result["failures"]:
+        lines.extend(["## Failures", ""])
+        for f in result["failures"]:
+            prefix = f"c={f['concurrency']} " if f.get("concurrency") is not None else ""
+            lines.append(f"- {prefix}{METRIC_LABELS.get(f['metric'], f['metric'])}: {f['detail']}")
+        lines.append("")
+    else:
+        lines.extend(["All checks passed.", ""])
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Regression gate comparing two raw bench.py JSON runs")
+    ap.add_argument("--baseline", required=True, help="baseline raw bench.py JSON")
+    ap.add_argument("--candidate", required=True, help="candidate raw bench.py JSON")
+    ap.add_argument("--max-tps-drop-pct", type=float, default=10.0)
+    ap.add_argument("--max-ttft-increase-pct", type=float, default=20.0)
+    ap.add_argument("--max-tpot-increase-pct", type=float, default=20.0)
+    ap.add_argument("--max-error-rate", type=float, default=0.01)
+    ap.add_argument("--max-slo-drop-points", type=float, default=None,
+                    help="optional max SLO attainment drop in percentage points (requires SLO-enabled runs)")
+    ap.add_argument("--allow-missing", action="store_true",
+                    help="do not fail when one side lacks a concurrency level present in the other")
+    ap.add_argument("--out", default="", help="write Markdown gate report to this file")
+    ap.add_argument("--json-out", default="", help="write machine-readable gate result JSON")
+    args = ap.parse_args(argv)
+
+    try:
+        base_run = load_run(args.baseline)
+        cand_run = load_run(args.candidate)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"gate input error: {exc}", file=sys.stderr)
+        return 1
+
+    result = evaluate_gate(
+        base_run,
+        cand_run,
+        max_tps_drop_pct=args.max_tps_drop_pct,
+        max_ttft_increase_pct=args.max_ttft_increase_pct,
+        max_tpot_increase_pct=args.max_tpot_increase_pct,
+        max_error_rate=args.max_error_rate,
+        max_slo_drop_points=args.max_slo_drop_points,
+        allow_missing=args.allow_missing,
+        baseline_path=args.baseline,
+        candidate_path=args.candidate,
+    )
+    report = render_markdown(result)
+    print(report)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(report + "\n", encoding="utf-8")
+        print(f"gate report -> {args.out}", file=sys.stderr)
+    if args.json_out:
+        json_path = Path(args.json_out)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"gate summary -> {args.json_out}", file=sys.stderr)
+    return 0 if result["passed"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

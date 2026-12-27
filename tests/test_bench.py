@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 import analyze  # noqa: E402
 import bench  # noqa: E402
+import gate  # noqa: E402
 
 # The shell scripts are POSIX bash. On Windows the Python tests still run, while
 # these two bash-only checks are skipped (validate them manually via WSL/Git Bash).
@@ -42,8 +43,9 @@ def _fake_run(tag: str, levels: list[dict]) -> dict:
     }
 
 
-def _level(c: int, tps: float, ttft: float, n: int = 8, fail: int = 0) -> dict:
-    return {
+def _level(c: int, tps: float, ttft: float, n: int = 8, fail: int = 0,
+           *, tpot: float = 1.0, slo_attainment: float | None = None) -> dict:
+    d = {
         "concurrency": c, "n": n, "ok": n - fail, "fail": fail,
         "error_rate": round(fail / n, 4), "errors_sample": [],
         "wall_s": 1.0, "ttft_p50_ms": ttft, "ttft_p90_ms": ttft, "ttft_p95_ms": ttft,
@@ -52,6 +54,13 @@ def _level(c: int, tps: float, ttft: float, n: int = 8, fail: int = 0) -> dict:
         "output_tps": tps, "rps": 1.0, "avg_output_tokens": 32.0, "requested_output_tokens": 32,
         "avg_prompt_tokens_server": 128.0,
     }
+    if slo_attainment is not None:
+        d["slo_attainment"] = slo_attainment
+        d["slo_ok"] = round(slo_attainment * n)
+        d["goodput_rps"] = round(slo_attainment * 1.0, 2)
+        d["slo_ttft_ms"] = 500.0
+        d["slo_tpot_ms"] = 5.0
+    return d
 
 
 def test_make_prompt_modes():
@@ -102,6 +111,98 @@ def test_summarize_level_handles_failures():
     assert s["ttft_p50_ms"] == 100.0
     assert s["ttft_p95_ms"] == 200.0
     assert s["avg_prompt_tokens_server"] == 128.0
+    assert s["slo_attainment"] is None and s["goodput_rps"] is None
+
+
+def test_slo_attainment_and_goodput():
+    results = [
+        {"ok": True, "ttft_ms": 100.0, "tpot_ms": 2.0, "latency_ms": 300.0, "tokens": 100, "prompt_tokens": 128},
+        {"ok": True, "ttft_ms": 300.0, "tpot_ms": 2.0, "latency_ms": 500.0, "tokens": 100, "prompt_tokens": 128},
+        {"ok": False, "err": "HTTP 500", "latency_ms": 50.0},
+    ]
+    s = bench.summarize_level(2, results, 2.0, 100, slo_ttft_ms=200.0, slo_tpot_ms=5.0)
+    assert s["slo_ttft_ms"] == 200.0 and s["slo_tpot_ms"] == 5.0
+    assert s["slo_ok"] == 1
+    assert s["slo_attainment"] == 0.3333
+    assert s["goodput_rps"] == 0.5
+    # TPOT SLO stricter than every request -> zero attainment.
+    s2 = bench.summarize_level(2, results, 2.0, 100, slo_tpot_ms=1.0)
+    assert s2["slo_ok"] == 0 and s2["slo_attainment"] == 0.0 and s2["goodput_rps"] == 0.0
+
+
+def test_report_slo_section():
+    run = _fake_run("tp1_cache_on", [
+        _level(1, 100.0, 200.0, slo_attainment=1.0),
+        _level(4, 300.0, 500.0, slo_attainment=0.75),
+    ])
+    run["slo_ttft_ms"] = 500.0
+    run["slo_tpot_ms"] = 5.0
+    report, summary = analyze.build_report([run])
+    assert "SLO attain @peak" in report
+    assert "## 5. SLO attainment & goodput" in report
+    assert summary["runs"][0]["slo_ttft_ms"] == 500.0
+    assert summary["runs"][0]["peak"]["slo_attainment"] == 0.75
+
+
+def test_gate_pass():
+    base = _fake_run("tp1_cache_on", [
+        _level(1, 100.0, 200.0, slo_attainment=1.0),
+        _level(4, 300.0, 500.0, slo_attainment=0.9),
+    ])
+    cand = _fake_run("tp1_cache_on", [
+        _level(1, 98.0, 210.0, slo_attainment=0.99),
+        _level(4, 290.0, 520.0, slo_attainment=0.87),
+    ])
+    result = gate.evaluate_gate(base, cand, max_slo_drop_points=5.0)
+    assert result["passed"] is True
+    assert result["failures"] == []
+    md = gate.render_markdown(result)
+    assert "Result: PASS" in md and "All checks passed." in md
+    assert "SLO attainment" in md
+
+
+def test_gate_detects_regressions():
+    base = _fake_run("tp1_cache_on", [
+        _level(1, 100.0, 200.0, slo_attainment=1.0),
+        _level(4, 300.0, 500.0, tpot=2.0, slo_attainment=1.0),
+    ])
+    cand = _fake_run("tp1_cache_on", [
+        _level(1, 100.0, 200.0, slo_attainment=1.0),
+        _level(4, 250.0, 700.0, fail=1, tpot=3.0, slo_attainment=0.5),
+    ])
+    result = gate.evaluate_gate(base, cand, max_slo_drop_points=5.0)
+    assert result["passed"] is False
+    metrics = {f["metric"] for f in result["failures"]}
+    assert {"output_tps", "ttft_p95_ms", "tpot_p95_ms", "error_rate", "slo_attainment"} <= metrics
+    md = gate.render_markdown(result)
+    assert "Result: FAIL" in md and "## Failures" in md
+    assert "c=4" in md
+
+
+def test_gate_missing_concurrency_and_cli(tmp_path):
+    base = _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0), _level(4, 300.0, 500.0)])
+    cand = _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0)])
+    result = gate.evaluate_gate(base, cand)
+    assert result["passed"] is False
+    assert result["missing_in_candidate"] == [4]
+    assert any(f["metric"] == "coverage" for f in result["failures"])
+    allowed = gate.evaluate_gate(base, cand, allow_missing=True)
+    assert allowed["passed"] is True and allowed["missing_in_candidate"] == [4]
+
+    base_path = tmp_path / "base.json"
+    cand_path = tmp_path / "cand.json"
+    base_path.write_text(json.dumps(base), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand), encoding="utf-8")
+    out_md = tmp_path / "gate.md"
+    out_json = tmp_path / "gate.json"
+    rc = gate.main(["--baseline", str(base_path), "--candidate", str(cand_path),
+                    "--out", str(out_md), "--json-out", str(out_json)])
+    assert rc == 2
+    assert "Result: FAIL" in out_md.read_text(encoding="utf-8")
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["passed"] is False and saved["missing_in_candidate"] == [4]
+    rc_allow = gate.main(["--baseline", str(base_path), "--candidate", str(cand_path), "--allow-missing"])
+    assert rc_allow == 0
 
 
 def test_report_tables_and_cache_delta():
@@ -199,13 +300,15 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
             [sys.executable, str(ROOT / "bench.py"),
              "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
              "--concurrency", "1,2", "--num-prompts", "4", "--input-tokens", "64",
-             "--output-tokens", "16", "--warmup", "0", "--tag", "mock_tp1_cache_on",
+             "--output-tokens", "16", "--warmup", "0", "--slo-ttft-ms", "1000",
+             "--slo-tpot-ms", "10", "--tag", "mock_tp1_cache_on",
              "--out", str(out)],
             cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.0"
+        assert data["schema_version"] == "2.1"
+        assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
         for lv in data["levels"]:
@@ -213,6 +316,8 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
             assert lv["ttft_p95_ms"] > 0
             assert lv["avg_output_tokens"] == 16.0
             assert lv["output_tps"] > 0
+            assert lv["slo_attainment"] == 1.0
+            assert lv["goodput_rps"] > 0
 
         report_path = tmp_path / "report.md"
         proc2 = subprocess.run(

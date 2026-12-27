@@ -4,6 +4,8 @@
 Measures per concurrency level:
   TTFT p50/p90/p95/p99 (ms), TPOT p50/p95/p99 (ms/token),
   output tok/s, req/s, latency p50/p95/p99, failure rate.
+  Optional SLO mode (--slo-ttft-ms/--slo-tpot-ms) also reports SLO attainment
+  and goodput (requests meeting both SLOs per wall-clock second).
 
 Usage:
   python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
@@ -36,7 +38,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.0"
+SCHEMA_VERSION = "2.1"
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -203,6 +205,9 @@ def summarize_level(
     results: list[dict[str, Any]],
     wall_s: float,
     output_tokens_requested: int,
+    *,
+    slo_ttft_ms: float | None = None,
+    slo_tpot_ms: float | None = None,
 ) -> dict[str, Any]:
     ok = [r for r in results if r.get("ok")]
     fails = [r for r in results if not r.get("ok")]
@@ -212,6 +217,23 @@ def summarize_level(
     toks = sum(int(r.get("tokens", 0)) for r in ok)
     prompt_tokens = [r["prompt_tokens"] for r in ok if r.get("prompt_tokens") is not None]
     n = len(results)
+    ttft_limit = float(slo_ttft_ms) if slo_ttft_ms and slo_ttft_ms > 0 else None
+    tpot_limit = float(slo_tpot_ms) if slo_tpot_ms and slo_tpot_ms > 0 else None
+    slo_enabled = ttft_limit is not None or tpot_limit is not None
+    slo_ok: int | None = None
+    slo_attainment: float | None = None
+    goodput_rps: float | None = None
+    if slo_enabled:
+        def _meets_slo(r: dict[str, Any]) -> bool:
+            if ttft_limit is not None and float(r.get("ttft_ms", 0.0)) > ttft_limit:
+                return False
+            if tpot_limit is not None and float(r.get("tpot_ms", 0.0)) > tpot_limit:
+                return False
+            return True
+
+        slo_ok = sum(1 for r in ok if _meets_slo(r))
+        slo_attainment = round(slo_ok / n, 4) if n else 0.0
+        goodput_rps = round(slo_ok / wall_s, 2) if wall_s > 0 else 0.0
     return {
         "concurrency": concurrency,
         "n": n,
@@ -235,6 +257,11 @@ def summarize_level(
         "avg_output_tokens": round(toks / len(ok), 1) if ok else 0.0,
         "requested_output_tokens": output_tokens_requested,
         "avg_prompt_tokens_server": round(sum(prompt_tokens) / len(prompt_tokens), 1) if prompt_tokens else None,
+        "slo_ttft_ms": ttft_limit,
+        "slo_tpot_ms": tpot_limit,
+        "slo_ok": slo_ok,
+        "slo_attainment": slo_attainment,
+        "goodput_rps": goodput_rps,
     }
 
 
@@ -268,7 +295,14 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
         await asyncio.gather(*(worker(i) for i in range(args.num_prompts)))
         wall = time.perf_counter() - t0
 
-    return summarize_level(concurrency, results, wall, args.output_tokens)
+    return summarize_level(
+        concurrency,
+        results,
+        wall,
+        args.output_tokens,
+        slo_ttft_ms=getattr(args, "slo_ttft_ms", 0.0),
+        slo_tpot_ms=getattr(args, "slo_tpot_ms", 0.0),
+    )
 
 
 def parse_concurrency(raw: str) -> list[int]:
@@ -317,6 +351,8 @@ async def run(args: argparse.Namespace) -> int:
         "num_prompts": args.num_prompts,
         "seed": args.seed,
         "warmup": args.warmup,
+        "slo_ttft_ms": args.slo_ttft_ms if args.slo_ttft_ms > 0 else None,
+        "slo_tpot_ms": args.slo_tpot_ms if args.slo_tpot_ms > 0 else None,
         "client": {
             "python": platform_mod.python_version(),
             "platform": platform_mod.platform(),
@@ -363,6 +399,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cooldown", type=float, default=0.0)
     ap.add_argument("--prompt-mode", choices=("shared", "varied"), default="shared")
     ap.add_argument("--prompt-style", choices=("words", "instruct"), default="words")
+    ap.add_argument("--slo-ttft-ms", type=float, default=0.0,
+                    help="optional TTFT SLO in ms; 0 disables SLO/goodput reporting")
+    ap.add_argument("--slo-tpot-ms", type=float, default=0.0,
+                    help="optional TPOT SLO in ms/token; 0 disables TPOT SLO check")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--tag", default="run")
     ap.add_argument("--out", default="")
@@ -375,6 +415,8 @@ def main() -> int:
         raise SystemExit("--num-prompts, --input-tokens, --output-tokens must be > 0")
     if args.timeout <= 0:
         raise SystemExit("--timeout must be > 0")
+    if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0:
+        raise SystemExit("--slo-ttft-ms and --slo-tpot-ms must be >= 0 (0 disables)")
     return asyncio.run(run(args))
 
 
