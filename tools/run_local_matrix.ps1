@@ -13,6 +13,8 @@ param(
     [string]$Concurrency = '1,2,4',
     [int]$NumPrompts = 6,
     [ValidateSet('shared', 'varied')][string]$PromptMode = 'shared',
+    [double]$SloTtftMs = 0,
+    [double]$SloTpotMs = 0,
     [switch]$UnloadOllama,
     [switch]$IncludeOllama,
     [string]$ResultsSubdir = 'local_tp1_cache_instruct'
@@ -197,7 +199,7 @@ function Run-Mode {
     $benchStart = Get-Date
     Set-Status ("BENCH_RUNNING cache={0}" -f $Mode)
     Set-Location -LiteralPath $bench
-    & python bench.py --base-url http://127.0.0.1:8010/v1 --model qwen2.5-0.5b-instruct --concurrency $Concurrency --num-prompts $NumPrompts --input-tokens 256 --output-tokens 64 --warmup 2 --timeout 60 --prompt-mode $PromptMode --prompt-style instruct --tag $tag --out $outJson *>> $benchLog
+    & python bench.py --base-url http://127.0.0.1:8010/v1 --model qwen2.5-0.5b-instruct --concurrency $Concurrency --num-prompts $NumPrompts --input-tokens 256 --output-tokens 64 --warmup 2 --timeout 60 --prompt-mode $PromptMode --prompt-style instruct --slo-ttft-ms $SloTtftMs --slo-tpot-ms $SloTpotMs --tag $tag --out $outJson *>> $benchLog
     $benchRc = $LASTEXITCODE
     $benchEnd = Get-Date
     $dur = [math]::Round(($benchEnd - $benchStart).TotalSeconds, 1)
@@ -241,7 +243,7 @@ function Run-OllamaRef {
     $benchStart = Get-Date
     Set-Status ("BENCH_RUNNING ollama={0}" -f $PromptMode)
     Set-Location -LiteralPath $bench
-    & python bench.py --base-url http://127.0.0.1:11435/v1 --model qwen2.5:0.5b --concurrency $Concurrency --num-prompts $NumPrompts --input-tokens 256 --output-tokens 64 --warmup 2 --timeout 180 --prompt-mode $PromptMode --prompt-style instruct --tag $tag --out $outJson *>> $benchLog
+    & python bench.py --base-url http://127.0.0.1:11435/v1 --model qwen2.5:0.5b --concurrency $Concurrency --num-prompts $NumPrompts --input-tokens 256 --output-tokens 64 --warmup 2 --timeout 180 --prompt-mode $PromptMode --prompt-style instruct --slo-ttft-ms $SloTtftMs --slo-tpot-ms $SloTpotMs --tag $tag --out $outJson *>> $benchLog
     $benchRc = $LASTEXITCODE
     $benchEnd = Get-Date
     $dur = [math]::Round(($benchEnd - $benchStart).TotalSeconds, 1)
@@ -262,7 +264,7 @@ function Run-OllamaRef {
 }
 
 Set-Status 'STARTING'
-Log ("run_local_matrix start cache={0} prompt_mode={1} max_minutes={2} attempts={3} min_free={4}MiB unload_ollama={5} include_ollama={6}" -f $Cache, $PromptMode, $MaxMinutes, $Attempts, $MinFreeMiB, $UnloadOllama, $IncludeOllama)
+Log ("run_local_matrix start cache={0} prompt_mode={1} max_minutes={2} attempts={3} min_free={4}MiB unload_ollama={5} include_ollama={6} slo_ttft_ms={7} slo_tpot_ms={8}" -f $Cache, $PromptMode, $MaxMinutes, $Attempts, $MinFreeMiB, $UnloadOllama, $IncludeOllama, $SloTtftMs, $SloTpotMs)
 
 $modes = @('on', 'off')
 if ($Cache -ne 'both') { $modes = @($Cache) }
