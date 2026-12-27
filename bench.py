@@ -33,6 +33,9 @@ Notes:
   * --prompt-file reads JSONL records with either "prompt" (string) or "messages"
     (OpenAI chat messages array, covering multi-turn replay); optional "max_tokens"
     overrides --output-tokens per record. Requests cycle through the file in order.
+  * --metrics-url optionally scrapes a Prometheus endpoint (e.g. vLLM /metrics)
+    before, during and after each level to report server-side token rates,
+    prefix-cache hit rate, queue depth and KV-cache usage.
 """
 from __future__ import annotations
 
@@ -44,6 +47,7 @@ import math
 import os
 import platform as platform_mod
 import random
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -52,7 +56,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.4"
+SCHEMA_VERSION = "2.5"
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -321,6 +325,236 @@ async def one_request(
         }
 
 
+_PROM_LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(\S+)")
+_SERVER_METRIC_NEEDLES = (
+    "prompt_tokens_total",
+    "generation_tokens_total",
+    "request_success_total",
+    "prefix_cache_queries_total",
+    "prefix_cache_hits_total",
+    "num_requests_running",
+    "num_requests_waiting",
+    "gpu_cache_usage_perc",
+    "kv_cache_usage_perc",
+    "cpu_cache_usage_perc",
+    "preemption",
+)
+
+
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
+    """Parse Prometheus text exposition and sum selected vLLM metrics over labels.
+
+    Histogram buckets (``_bucket``) and ``_created`` lines are ignored. Only
+    recognized vLLM serving metrics are retained so raw snapshots stay small.
+    """
+    values: dict[str, float] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _PROM_LINE_RE.match(line)
+        if not m:
+            continue
+        name, raw_val = m.group(1), m.group(2)
+        if name.endswith("_bucket") or name.endswith("_created"):
+            continue
+        if not any(needle in name for needle in _SERVER_METRIC_NEEDLES):
+            continue
+        try:
+            val = float(raw_val)
+        except ValueError:
+            continue
+        if math.isnan(val):
+            continue
+        values[name] = values.get(name, 0.0) + val
+    return values
+
+
+def _pick_metric(values: dict[str, float], needles: tuple[str, ...]) -> tuple[str | None, float | None]:
+    for needle in needles:
+        for name, val in values.items():
+            if needle in name:
+                return name, val
+    return None, None
+
+
+def summarize_server_metrics(
+    snapshots: list[dict[str, Any]],
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Summarize Prometheus snapshots taken during one load level."""
+    warnings = list(warnings or [])
+    if not snapshots:
+        return {
+            "enabled": True,
+            "samples": 0,
+            "elapsed_s": None,
+            "counters": {},
+            "rates": {},
+            "prefix_cache_hit_rate": None,
+            "gauges": {},
+            "warnings": warnings,
+        }
+    snaps = sorted(snapshots, key=lambda s: float(s.get("t_s", 0.0)))
+    first, last = snaps[0], snaps[-1]
+    elapsed = max(0.0, float(last.get("t_s", 0.0)) - float(first.get("t_s", 0.0)))
+    first_vals = first.get("values") or {}
+    last_vals = last.get("values") or {}
+
+    counter_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("prompt_tokens", ("prompt_tokens_total",)),
+        ("generation_tokens", ("generation_tokens_total",)),
+        ("request_success", ("request_success_total",)),
+        ("prefix_cache_queries", ("prefix_cache_queries_total",)),
+        ("prefix_cache_hits", ("prefix_cache_hits_total",)),
+        ("preemptions", ("num_preemptions_total", "preemptions_total", "preemption")),
+    )
+    counters: dict[str, float | None] = {}
+    for key, needles in counter_specs:
+        _, v0 = _pick_metric(first_vals, needles)
+        _, v1 = _pick_metric(last_vals, needles)
+        if v0 is None or v1 is None:
+            counters[key] = None
+        elif v1 < v0:
+            counters[key] = None
+            warnings.append(f"counter reset detected for {key} ({v0:g} -> {v1:g})")
+        else:
+            counters[key] = round(v1 - v0, 4)
+
+    rates: dict[str, float | None] = {}
+    for key in ("prompt_tokens", "generation_tokens", "request_success"):
+        delta = counters.get(key)
+        rates[f"{key}_per_s"] = (
+            round(float(delta) / elapsed, 3)
+            if delta is not None and elapsed > 0
+            else None
+        )
+
+    cache_rate: float | None = None
+    queries = counters.get("prefix_cache_queries")
+    hits = counters.get("prefix_cache_hits")
+    if queries is not None and hits is not None and queries > 0:
+        cache_rate = round(float(hits) / float(queries), 4)
+
+    gauge_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("num_requests_running", ("num_requests_running",)),
+        ("num_requests_waiting", ("num_requests_waiting",)),
+        ("kv_cache_usage_perc", ("kv_cache_usage_perc", "gpu_cache_usage_perc")),
+        ("cpu_cache_usage_perc", ("cpu_cache_usage_perc",)),
+    )
+    gauges: dict[str, dict[str, Any]] = {}
+    for key, needles in gauge_specs:
+        series: list[float] = []
+        metric_name: str | None = None
+        for snap in snaps:
+            name, val = _pick_metric(snap.get("values") or {}, needles)
+            if val is not None:
+                metric_name = metric_name or name
+                series.append(float(val))
+        if series:
+            gauges[key] = {
+                "metric": metric_name,
+                "samples": len(series),
+                "min": round(min(series), 4),
+                "mean": round(sum(series) / len(series), 4),
+                "max": round(max(series), 4),
+                "last": round(series[-1], 4),
+            }
+
+    return {
+        "enabled": True,
+        "samples": len(snaps),
+        "elapsed_s": round(elapsed, 3),
+        "counters": counters,
+        "rates": rates,
+        "prefix_cache_hit_rate": cache_rate,
+        "gauges": gauges,
+        "warnings": warnings,
+    }
+
+
+class ServerMetricsSampler:
+    """Scrape a Prometheus /metrics endpoint before, during and after a level."""
+
+    def __init__(self, url: str, interval: float = 1.0, timeout: float = 2.0) -> None:
+        self.url = url
+        self.interval = max(0.05, float(interval))
+        self.timeout = max(0.1, float(timeout))
+        self.snapshots: list[dict[str, Any]] = []
+        self.warnings: list[str] = []
+        self._session: aiohttp.ClientSession | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._t0 = 0.0
+
+    def _warn(self, message: str) -> None:
+        if len(self.warnings) < 8 and message not in self.warnings:
+            self.warnings.append(message)
+
+    async def _scrape(self, t_s: float) -> dict[str, Any] | None:
+        assert self._session is not None
+        try:
+            async with self._session.get(
+                self.url, timeout=aiohttp.ClientTimeout(total=self.timeout)
+            ) as resp:
+                if resp.status != 200:
+                    self._warn(f"metrics scrape HTTP {resp.status}")
+                    return None
+                text = await resp.text()
+        except Exception as exc:  # noqa: BLE001 - sampling must not break the benchmark
+            self._warn(f"metrics scrape failed: {type(exc).__name__}: {exc}")
+            return None
+        values = parse_prometheus_metrics(text)
+        if not values:
+            self._warn("no recognized vLLM metrics in scrape")
+            return None
+        return {"t_s": round(float(t_s), 3), "values": values}
+
+    async def begin(self) -> None:
+        self._session = aiohttp.ClientSession()
+        snap = await self._scrape(0.0)
+        if snap is not None:
+            self.snapshots.append(snap)
+
+    def start_loop(self, t0: float) -> None:
+        self._t0 = t0
+        self._task = asyncio.create_task(self._loop())
+
+    async def _loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.interval)
+                snap = await self._scrape(time.perf_counter() - self._t0)
+                if snap is not None:
+                    self.snapshots.append(snap)
+        except asyncio.CancelledError:
+            raise
+
+    async def finish(self, wall_s: float) -> dict[str, Any]:
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        snap = await self._scrape(wall_s)
+        if snap is not None:
+            self.snapshots.append(snap)
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+        return summarize_server_metrics(self.snapshots, self.warnings)
+
+
+async def _begin_metrics(args: argparse.Namespace) -> ServerMetricsSampler | None:
+    url = getattr(args, "metrics_url", "") or ""
+    if not url:
+        return None
+    sampler = ServerMetricsSampler(url, getattr(args, "metrics_interval", 1.0) or 1.0)
+    await sampler.begin()
+    return sampler
+
+
 def summarize_level(
     concurrency: int | None,
     results: list[dict[str, Any]],
@@ -545,9 +779,12 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
     sem = asyncio.Semaphore(concurrency)
     connector = aiohttp.TCPConnector(limit=0)
     results: list[dict[str, Any]] = []
+    sampler = await _begin_metrics(args)
 
     async with aiohttp.ClientSession(connector=connector) as session:
         t0 = time.perf_counter()
+        if sampler is not None:
+            sampler.start_loop(t0)
 
         async def worker(i: int) -> None:
             prompt, messages, max_tokens = request_for_index(args, i)
@@ -584,6 +821,8 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
         getattr(args, "slo_ttft_ms", 0.0) or 0.0,
         getattr(args, "slo_tpot_ms", 0.0) or 0.0,
     )
+    if sampler is not None:
+        level["server_metrics"] = await sampler.finish(wall)
     return level
 
 
@@ -591,9 +830,12 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
     """Closed-loop soak: keep ``concurrency`` workers busy for --soak-seconds."""
     connector = aiohttp.TCPConnector(limit=0)
     results: list[dict[str, Any]] = []
+    sampler = await _begin_metrics(args)
     t0 = time.perf_counter()
     deadline = t0 + args.soak_seconds
     next_index = 0
+    if sampler is not None:
+        sampler.start_loop(t0)
 
     async with aiohttp.ClientSession(connector=connector) as session:
         async def worker() -> None:
@@ -639,6 +881,8 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
         getattr(args, "slo_ttft_ms", 0.0) or 0.0,
         getattr(args, "slo_tpot_ms", 0.0) or 0.0,
     )
+    if sampler is not None:
+        level["server_metrics"] = await sampler.finish(wall)
     return level
 
 
@@ -669,6 +913,7 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
     active = 0
     peak_in_flight = 0
     tasks: set[asyncio.Task[None]] = set()
+    sampler = await _begin_metrics(args)
 
     async with aiohttp.ClientSession(connector=connector) as session:
         async def worker(i: int) -> None:
@@ -693,6 +938,8 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
                 active -= 1
 
         t0 = time.perf_counter()
+        if sampler is not None:
+            sampler.start_loop(t0)
         for i, at in enumerate(offsets):
             delay = t0 + at - time.perf_counter()
             if delay > 0:
@@ -728,6 +975,8 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
         getattr(args, "slo_ttft_ms", 0.0) or 0.0,
         getattr(args, "slo_tpot_ms", 0.0) or 0.0,
     )
+    if sampler is not None:
+        level["server_metrics"] = await sampler.finish(wall)
     return level
 
 
@@ -822,6 +1071,8 @@ async def run(args: argparse.Namespace) -> int:
         "duration_s": args.duration if load_mode == "open" else None,
         "soak_seconds": soak_seconds if load_mode == "closed" and soak_seconds > 0 else None,
         "bucket_seconds": bucket_seconds if bucket_seconds > 0 else None,
+        "metrics_url": args.metrics_url or None,
+        "metrics_interval": args.metrics_interval if args.metrics_url else None,
         "arrival_process": args.arrival_process if load_mode == "open" else None,
         "seed": args.seed,
         "warmup": args.warmup,
@@ -898,6 +1149,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="closed-loop soak duration in seconds; when > 0, keeps --concurrency workers busy for this long instead of --num-prompts")
     ap.add_argument("--bucket-seconds", type=float, default=0.0,
                     help="time-series bucket size in seconds (closed or open); 0 disables series/stability output")
+    ap.add_argument("--metrics-url", default="",
+                    help="optional Prometheus /metrics URL (e.g. http://127.0.0.1:8000/metrics) for server-side vLLM telemetry")
+    ap.add_argument("--metrics-interval", type=float, default=1.0,
+                    help="seconds between Prometheus scrapes while a level is running (default 1.0)")
     ap.add_argument("--input-tokens", type=int, default=512)
     ap.add_argument("--output-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=float, default=600.0)
@@ -925,6 +1180,8 @@ def main() -> int:
         raise SystemExit("--soak-seconds must be >= 0")
     if args.bucket_seconds < 0:
         raise SystemExit("--bucket-seconds must be >= 0")
+    if args.metrics_interval <= 0:
+        raise SystemExit("--metrics-interval must be > 0")
     if args.load_mode == "closed" and args.soak_seconds <= 0 and args.num_prompts <= 0:
         raise SystemExit("--num-prompts must be > 0")
     if args.load_mode == "open":
