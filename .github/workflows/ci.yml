@@ -119,6 +119,19 @@ jobs:
           PORT: "18008"
           RESULTS_DIR: results/mock-ci-retry
 
+      - name: Run strict-stream truncation mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          WARMUP: "0"
+          TPS: "1"
+          CONCURRENCY: "1"
+          NUM_PROMPTS: "4"
+          STRICT_STREAM: "1"
+          MOCK_TRUNCATE_COUNT: "1"
+          PORT: "18009"
+          RESULTS_DIR: results/mock-ci-truncated
+
       - name: Run closed-loop soak mock smoke test
         run: bash run_all.sh
         env:
