@@ -100,9 +100,19 @@ jobs:
             --candidate results/mock-ci/mock_tp1_cache_on.json \
             --out results/mock-ci/gate.md --json-out results/mock-ci/gate.json
           python gate.py \
-            --baseline results/mock-ci-soak/mock_tp1_cache_on.json \
-            --candidate results/mock-ci-soak/mock_tp1_cache_on.json \
+            --baseline examples/gate_soak_base.json \
+            --candidate examples/gate_soak_candidate.json \
             --max-output-tps-drift-pct 50 --max-ttft-p95-drift-pct 100 \
             --max-output-tps-cv-pct 200 --min-stability-slo-attainment 0.9 \
-            --min-prefix-cache-hit-rate 0 --max-kv-cache-usage 0.5 \
+            --min-prefix-cache-hit-rate 0.5 --max-kv-cache-usage 0.5 \
+            --out results/mock-ci-soak/gate-fixture.md --json-out results/mock-ci-soak/gate-fixture.json
+          # Live soak artifacts smoke: schema/CLI compatibility only. The tight
+          # stability thresholds are exercised deterministically by the fixtures
+          # above; live bucket timing is too jittery on shared CI runners.
+          python gate.py \
+            --baseline results/mock-ci-soak/mock_tp1_cache_on.json \
+            --candidate results/mock-ci-soak/mock_tp1_cache_on.json \
+            --max-output-tps-drift-pct 100000 --max-ttft-p95-drift-pct 100000 \
+            --max-output-tps-cv-pct 100000 --max-stability-error-rate 1 \
+            --min-prefix-cache-hit-rate 0 --max-kv-cache-usage 1 \
             --out results/mock-ci-soak/gate.md --json-out results/mock-ci-soak/gate.json

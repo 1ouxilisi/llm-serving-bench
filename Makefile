@@ -1,4 +1,4 @@
-.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-soak dry-run gate
+.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-soak dry-run gate gate-example
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -29,3 +29,6 @@ dry-run:
 
 gate:
 	python3 gate.py --baseline "$(BASELINE)" --candidate "$(CANDIDATE)"
+
+gate-example:
+	python3 gate.py --baseline examples/gate_soak_base.json --candidate examples/gate_soak_candidate.json --max-output-tps-drift-pct 50 --max-ttft-p95-drift-pct 100 --max-output-tps-cv-pct 200 --min-stability-slo-attainment 0.9 --min-prefix-cache-hit-rate 0.5 --max-kv-cache-usage 0.5 --out results/gate-example.md --json-out results/gate-example.json

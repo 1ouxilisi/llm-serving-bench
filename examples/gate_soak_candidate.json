@@ -1,0 +1,80 @@
+{
+  "schema_version": "2.8",
+  "tag": "gate_example_candidate",
+  "created_at": "2026-12-27T00:00:00+00:00",
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "load_mode": "closed",
+  "prompt_mode": "shared",
+  "num_prompts": null,
+  "soak_seconds": 2.0,
+  "bucket_seconds": 0.5,
+  "metrics_url": "http://127.0.0.1:8000/metrics",
+  "metrics_interval": 0.5,
+  "levels": [
+    {
+      "concurrency": 2,
+      "load_mode": "closed",
+      "soak": true,
+      "duration_s": 2.0,
+      "n": 32,
+      "ok": 32,
+      "fail": 0,
+      "error_rate": 0.0,
+      "output_tps": 97.0,
+      "rps": 1.94,
+      "ttft_p50_ms": 126.0,
+      "ttft_p95_ms": 210.0,
+      "ttft_p99_ms": 252.0,
+      "tpot_p50_ms": 1.6,
+      "tpot_p95_ms": 2.1,
+      "tpot_p99_ms": 2.5,
+      "latency_p50_ms": 420.0,
+      "latency_p95_ms": 545.0,
+      "latency_p99_ms": 630.0,
+      "slo_ttft_ms": 500.0,
+      "slo_tpot_ms": 5.0,
+      "slo_ok": 31,
+      "slo_attainment": 0.96,
+      "goodput_rps": 1.86,
+      "stability": {
+        "bucket_seconds": 0.5,
+        "total_buckets": 4,
+        "non_empty_buckets": 4,
+        "partial_buckets": 0,
+        "stability_buckets": 4,
+        "mean_output_tps": 97.0,
+        "output_tps_cv_pct": 8.0,
+        "output_tps_drift_pct": -8.0,
+        "ttft_p95_drift_pct": 12.0,
+        "error_buckets": 0,
+        "max_error_rate": 0.0,
+        "slo_attainment_min": 0.95
+      },
+      "server_metrics": {
+        "enabled": true,
+        "samples": 6,
+        "elapsed_s": 2.0,
+        "counters": {
+          "prompt_tokens": 4096.0,
+          "generation_tokens": 1552.0,
+          "request_success": 32.0,
+          "prefix_cache_queries": 100.0,
+          "prefix_cache_hits": 55.0,
+          "preemptions": 1.0
+        },
+        "rates": {
+          "prompt_tokens_per_s": 2048.0,
+          "generation_tokens_per_s": 776.0,
+          "request_success_per_s": 16.0
+        },
+        "prefix_cache_hit_rate": 0.55,
+        "gauges": {
+          "num_requests_running": {"min": 0.0, "mean": 1.0, "max": 2.0, "last": 2.0, "samples": 6},
+          "num_requests_waiting": {"min": 0.0, "mean": 0.0, "max": 0.0, "last": 0.0, "samples": 6},
+          "kv_cache_usage_perc": {"min": 0.21, "mean": 0.32, "max": 0.42, "last": 0.42, "samples": 6}
+        },
+        "warnings": []
+      }
+    }
+  ]
+}
