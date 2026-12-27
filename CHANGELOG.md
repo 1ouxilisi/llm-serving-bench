@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.8.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 服务端指标逐桶对齐：`--metrics-url` 与 `--bucket-seconds` 同时开启时新增 `levels[].server_series`（`bucket_seconds`、`samples_total`、`buckets[]`）。Prometheus 快照按 `t_s` 归入 `[k*B, (k+1)*B)`，结束快照夹入末尾桶；每桶含 `bucket`/`start_s`/`end_s`/`duration_s`/`partial`/`samples`/`counters`/`rates`/`prefix_cache_hit_rate`/`gauges`。Counter 差值以“上一桶最后一个快照”为基线（首桶用桶内首样本），空桶不跨桶累计；`rates` 按参与差值的快照实际时间跨度归一化（partial 桶不因桶宽短而虚高）。schema 升至 `2.6`，旧结果保持兼容。
+- `analyze.py`：追加第 8 节 `Server metrics time series (vLLM Prometheus)`（每档一行概览 + 每桶明细：prompt/gen tok/s、req/s、cache hit、preemptions、KV cache/running/waiting max；超过 60 桶省略 Markdown 明细），summary runs 增加 `server_time_series`。
+- `gate.py`：新增可选服务端阈值 `--min-prefix-cache-hit-rate`、`--max-kv-cache-usage`（0–1）、`--max-preemptions`，默认 `None` 不影响旧行为；启用任一阈值而候选缺 `server_metrics` 记 `server_metrics` 失败，指标为 null 亦判失败；gate JSON schema 升至 `1.2`，Markdown 报告与 `thresholds` 同步展示。
+- CI 门禁冒烟追加 `--min-prefix-cache-hit-rate 0 --max-kv-cache-usage 0.5`。
+- 测试增至 34 项（Linux 34 passed）：新增服务端分桶对齐（首桶 / 跨桶基线 / 空桶 / partial 桶）、报告第 8 节与 summary、gate 服务端通过 / 失败 / 缺指标，soak mock 端到端校验 `server_series`（`samples_total` 与桶内样本总数一致）。
+
 ## v0.7.0 — 2026-12-27
 
 ### Added
