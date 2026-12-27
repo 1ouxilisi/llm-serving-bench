@@ -8,6 +8,9 @@ Compares a candidate run against a baseline at each common load level
   * TPOT p95 increase
   * candidate error rate ceiling
   * optional SLO attainment drop when both runs used --slo-ttft-ms/--slo-tpot-ms
+  * optional soak stability checks when levels carry --bucket-seconds data:
+    throughput drift, TTFT p95 drift, throughput CV, max bucket error rate,
+    and optional minimum bucket SLO attainment
 
 Exit codes:
   0 = pass
@@ -34,6 +37,11 @@ METRIC_LABELS = {
     "tpot_p95_ms": "TPOT p95 ms",
     "error_rate": "error rate",
     "slo_attainment": "SLO attainment",
+    "output_tps_drift_pct": "stability throughput drift",
+    "ttft_p95_drift_pct": "stability TTFT p95 drift",
+    "output_tps_cv_pct": "stability throughput CV",
+    "stability_max_error_rate": "stability max bucket error rate",
+    "stability_slo_attainment_min": "stability min SLO attainment",
 }
 
 
@@ -102,10 +110,16 @@ def pct_change(base: float, cand: float) -> float | None:
     return (cand - base) / base * 100.0
 
 
+def _round_opt(value: Any) -> float | None:
+    if isinstance(value, (int, float)):
+        return round(float(value), 4)
+    return None
+
+
 def _check(
     metric: str,
-    baseline: float,
-    candidate: float,
+    baseline: float | None,
+    candidate: float | None,
     *,
     passed: bool,
     detail: str,
@@ -115,8 +129,8 @@ def _check(
 ) -> dict[str, Any]:
     return {
         "metric": metric,
-        "baseline": round(float(baseline), 4),
-        "candidate": round(float(candidate), 4),
+        "baseline": _round_opt(baseline),
+        "candidate": _round_opt(candidate),
         "delta_pct": None if delta_pct is None else round(delta_pct, 2),
         "delta_pp": None if delta_pp is None else round(delta_pp, 2),
         "threshold": threshold,
@@ -134,6 +148,11 @@ def evaluate_gate(
     max_tpot_increase_pct: float = 20.0,
     max_error_rate: float = 0.01,
     max_slo_drop_points: float | None = None,
+    max_output_tps_drift_pct: float | None = 15.0,
+    max_ttft_p95_drift_pct: float | None = 25.0,
+    max_output_tps_cv_pct: float | None = None,
+    max_stability_error_rate: float = 0.01,
+    min_stability_slo_attainment: float | None = None,
     allow_missing: bool = False,
     baseline_path: str = "",
     candidate_path: str = "",
@@ -254,6 +273,91 @@ def evaluate_gate(
                 threshold=max_slo_drop_points,
             ))
 
+        # Soak stability: candidate absolute health during the level (only when
+        # the candidate level carries --bucket-seconds stability data).
+        b_stab = b.get("stability") if isinstance(b.get("stability"), dict) else {}
+        k_stab = k.get("stability") if isinstance(k.get("stability"), dict) else {}
+        if k_stab:
+            b_drift = b_stab.get("output_tps_drift_pct")
+            k_drift = k_stab.get("output_tps_drift_pct")
+            if max_output_tps_drift_pct is not None and isinstance(k_drift, (int, float)):
+                drift_pass = float(k_drift) >= -float(max_output_tps_drift_pct)
+                drift_detail = (
+                    f"drift {float(k_drift):+.1f}% < allowed -{max_output_tps_drift_pct:.1f}%"
+                    if not drift_pass
+                    else f"drift {float(k_drift):+.1f}% >= allowed -{max_output_tps_drift_pct:.1f}%"
+                )
+                checks.append(_check(
+                    "output_tps_drift_pct", b_drift, float(k_drift), passed=drift_pass,
+                    detail=drift_detail,
+                    delta_pp=(float(k_drift) - float(b_drift)) if isinstance(b_drift, (int, float)) else None,
+                    threshold=max_output_tps_drift_pct,
+                ))
+
+            b_ttft_drift = b_stab.get("ttft_p95_drift_pct")
+            k_ttft_drift = k_stab.get("ttft_p95_drift_pct")
+            if max_ttft_p95_drift_pct is not None and isinstance(k_ttft_drift, (int, float)):
+                ttft_drift_pass = float(k_ttft_drift) <= float(max_ttft_p95_drift_pct)
+                ttft_drift_detail = (
+                    f"drift {float(k_ttft_drift):+.1f}% > allowed {max_ttft_p95_drift_pct:.1f}%"
+                    if not ttft_drift_pass
+                    else f"drift {float(k_ttft_drift):+.1f}% <= allowed {max_ttft_p95_drift_pct:.1f}%"
+                )
+                checks.append(_check(
+                    "ttft_p95_drift_pct", b_ttft_drift, float(k_ttft_drift),
+                    passed=ttft_drift_pass, detail=ttft_drift_detail,
+                    delta_pp=(float(k_ttft_drift) - float(b_ttft_drift)) if isinstance(b_ttft_drift, (int, float)) else None,
+                    threshold=max_ttft_p95_drift_pct,
+                ))
+
+            b_cv = b_stab.get("output_tps_cv_pct")
+            k_cv = k_stab.get("output_tps_cv_pct")
+            if max_output_tps_cv_pct is not None and isinstance(k_cv, (int, float)):
+                cv_pass = float(k_cv) <= float(max_output_tps_cv_pct)
+                cv_detail = (
+                    f"CV {float(k_cv):.1f}% > allowed {max_output_tps_cv_pct:.1f}%"
+                    if not cv_pass
+                    else f"CV {float(k_cv):.1f}% <= allowed {max_output_tps_cv_pct:.1f}%"
+                )
+                checks.append(_check(
+                    "output_tps_cv_pct", b_cv, float(k_cv), passed=cv_pass,
+                    detail=cv_detail,
+                    delta_pp=(float(k_cv) - float(b_cv)) if isinstance(b_cv, (int, float)) else None,
+                    threshold=max_output_tps_cv_pct,
+                ))
+
+            b_max_err = b_stab.get("max_error_rate")
+            k_max_err = k_stab.get("max_error_rate")
+            if isinstance(k_max_err, (int, float)):
+                max_err_pass = float(k_max_err) <= float(max_stability_error_rate)
+                max_err_detail = (
+                    f"{float(k_max_err) * 100:.2f}% > allowed {max_stability_error_rate * 100:.2f}%"
+                    if not max_err_pass
+                    else f"{float(k_max_err) * 100:.2f}% <= allowed {max_stability_error_rate * 100:.2f}%"
+                )
+                checks.append(_check(
+                    "stability_max_error_rate", b_max_err, float(k_max_err),
+                    passed=max_err_pass, detail=max_err_detail,
+                    delta_pp=(float(k_max_err) - float(b_max_err)) * 100.0 if isinstance(b_max_err, (int, float)) else None,
+                    threshold=max_stability_error_rate,
+                ))
+
+            b_slo_min = b_stab.get("slo_attainment_min")
+            k_slo_min = k_stab.get("slo_attainment_min")
+            if min_stability_slo_attainment is not None and isinstance(k_slo_min, (int, float)):
+                min_slo_pass = float(k_slo_min) >= float(min_stability_slo_attainment)
+                min_slo_detail = (
+                    f"{float(k_slo_min) * 100:.1f}% < allowed {min_stability_slo_attainment * 100:.1f}%"
+                    if not min_slo_pass
+                    else f"{float(k_slo_min) * 100:.1f}% >= allowed {min_stability_slo_attainment * 100:.1f}%"
+                )
+                checks.append(_check(
+                    "stability_slo_attainment_min", b_slo_min, float(k_slo_min),
+                    passed=min_slo_pass, detail=min_slo_detail,
+                    delta_pp=(float(k_slo_min) - float(b_slo_min)) * 100.0 if isinstance(b_slo_min, (int, float)) else None,
+                    threshold=min_stability_slo_attainment,
+                ))
+
         level_pass = all(ch["passed"] for ch in checks)
         levels.append({**key_fields(c), "passed": level_pass, "checks": checks})
         for ch in checks:
@@ -290,10 +394,15 @@ def evaluate_gate(
         "max_tpot_increase_pct": max_tpot_increase_pct,
         "max_error_rate": max_error_rate,
         "max_slo_drop_points": max_slo_drop_points,
+        "max_output_tps_drift_pct": max_output_tps_drift_pct,
+        "max_ttft_p95_drift_pct": max_ttft_p95_drift_pct,
+        "max_output_tps_cv_pct": max_output_tps_cv_pct,
+        "max_stability_error_rate": max_stability_error_rate,
+        "min_stability_slo_attainment": min_stability_slo_attainment,
         "allow_missing": allow_missing,
     }
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "baseline": {
             "path": baseline_path,
             "tag": base_run.get("tag"),
@@ -320,15 +429,20 @@ def evaluate_gate(
 def _fmt_value(metric: str, value: Any) -> str:
     if not isinstance(value, (int, float)):
         return "n/a"
-    if metric in ("error_rate", "slo_attainment"):
+    if metric in ("error_rate", "slo_attainment", "stability_max_error_rate", "stability_slo_attainment_min"):
         return f"{value * 100:.2f}%"
+    if metric in ("output_tps_drift_pct", "ttft_p95_drift_pct", "output_tps_cv_pct"):
+        return f"{value:+.1f}%"
     if metric == "output_tps":
         return f"{value:.1f}"
     return f"{value:.2f}"
 
 
 def _fmt_delta(metric: str, ch: dict[str, Any]) -> str:
-    if metric in ("error_rate", "slo_attainment"):
+    if metric in (
+        "error_rate", "slo_attainment", "output_tps_drift_pct", "ttft_p95_drift_pct",
+        "output_tps_cv_pct", "stability_max_error_rate", "stability_slo_attainment_min",
+    ):
         d = ch.get("delta_pp")
         if d is None:
             return "-"
@@ -350,6 +464,16 @@ def _fmt_threshold(metric: str, threshold: Any) -> str:
         return f"{threshold * 100:.2f}% max"
     if metric == "slo_attainment":
         return f"drop <= {threshold:.1f}pp"
+    if metric == "output_tps_drift_pct":
+        return f"drift >= -{threshold:.1f}%"
+    if metric == "ttft_p95_drift_pct":
+        return f"drift <= {threshold:.1f}%"
+    if metric == "output_tps_cv_pct":
+        return f"CV <= {threshold:.1f}%"
+    if metric == "stability_max_error_rate":
+        return f"{threshold * 100:.2f}% max"
+    if metric == "stability_slo_attainment_min":
+        return f">= {threshold * 100:.1f}%"
     return str(threshold)
 
 
@@ -373,6 +497,16 @@ def render_markdown(result: dict[str, Any]) -> str:
     ]
     if th.get("max_slo_drop_points") is not None:
         lines[-1] += f"; SLO attainment drop <= {th['max_slo_drop_points']:.1f}pp"
+    if th.get("max_output_tps_drift_pct") is not None:
+        lines[-1] += f"; stability throughput drift >= -{th['max_output_tps_drift_pct']:.1f}%"
+    if th.get("max_ttft_p95_drift_pct") is not None:
+        lines[-1] += f"; stability TTFT p95 drift <= {th['max_ttft_p95_drift_pct']:.1f}%"
+    if th.get("max_output_tps_cv_pct") is not None:
+        lines[-1] += f"; stability throughput CV <= {th['max_output_tps_cv_pct']:.1f}%"
+    if th.get("max_stability_error_rate") is not None:
+        lines[-1] += f"; stability max bucket error rate <= {th['max_stability_error_rate'] * 100:.2f}%"
+    if th.get("min_stability_slo_attainment") is not None:
+        lines[-1] += f"; stability min SLO attainment >= {th['min_stability_slo_attainment'] * 100:.1f}%"
     lines.append("")
 
     if result["levels"]:
@@ -415,6 +549,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-error-rate", type=float, default=0.01)
     ap.add_argument("--max-slo-drop-points", type=float, default=None,
                     help="optional max SLO attainment drop in percentage points (requires SLO-enabled runs)")
+    ap.add_argument("--max-output-tps-drift-pct", type=float, default=15.0,
+                    help="stability: allowed downward throughput drift in %% across a level (default 15)")
+    ap.add_argument("--max-ttft-p95-drift-pct", type=float, default=25.0,
+                    help="stability: allowed upward TTFT p95 drift in %% across a level (default 25)")
+    ap.add_argument("--max-output-tps-cv-pct", type=float, default=None,
+                    help="stability: optional max per-bucket throughput coefficient of variation (%%)")
+    ap.add_argument("--max-stability-error-rate", type=float, default=0.01,
+                    help="stability: max error rate in any bucket (default 0.01)")
+    ap.add_argument("--min-stability-slo-attainment", type=float, default=None,
+                    help="stability: optional minimum per-bucket SLO attainment (0-1)")
     ap.add_argument("--allow-missing", action="store_true",
                     help="do not fail when one side lacks a concurrency level present in the other")
     ap.add_argument("--out", default="", help="write Markdown gate report to this file")
@@ -436,6 +580,11 @@ def main(argv: list[str] | None = None) -> int:
         max_tpot_increase_pct=args.max_tpot_increase_pct,
         max_error_rate=args.max_error_rate,
         max_slo_drop_points=args.max_slo_drop_points,
+        max_output_tps_drift_pct=args.max_output_tps_drift_pct,
+        max_ttft_p95_drift_pct=args.max_ttft_p95_drift_pct,
+        max_output_tps_cv_pct=args.max_output_tps_cv_pct,
+        max_stability_error_rate=args.max_stability_error_rate,
+        min_stability_slo_attainment=args.min_stability_slo_attainment,
         allow_missing=args.allow_missing,
         baseline_path=args.baseline,
         candidate_path=args.candidate,
