@@ -17,6 +17,11 @@ Usage:
       --load-mode open --request-rate 2,4,8 --duration 10 --arrival-process poisson \
       --tag open_2_4_8 --out results/open_2_4_8.json
 
+  # Replay a JSONL workload (single or multi-turn messages) instead of synthetic prompts
+  python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+      --prompt-file examples/replay_sample.jsonl --concurrency 1,4 --num-prompts 12 \
+      --tag replay_tp1 --out results/replay_tp1.json
+
 Notes:
   * --input-tokens is an approximation (1 English word ~= 1.3 tokens on most tokenizers).
   * Actual completion tokens come from the server usage block when present; otherwise
@@ -25,11 +30,15 @@ Notes:
     request a distinct prompt to reduce cache effects.
   * Prompt style "words" is the legacy random word list; "instruct" builds a realistic
     technical context + question so instruction-tuned models actually produce long replies.
+  * --prompt-file reads JSONL records with either "prompt" (string) or "messages"
+    (OpenAI chat messages array, covering multi-turn replay); optional "max_tokens"
+    overrides --output-tokens per record. Requests cycle through the file in order.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -43,7 +52,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.2"
+SCHEMA_VERSION = "2.3"
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -98,6 +107,110 @@ def make_prompt(
     return " ".join(rnd.choice(WORDS) for _ in range(n_words))
 
 
+def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Load a JSONL workload of chat requests for replay.
+
+    Each non-empty line is a JSON object with either:
+      * "prompt": non-empty string -> single user message, or
+      * "messages": non-empty list of {"role": str, "content": str} (multi-turn).
+    Optional "max_tokens" (positive int) overrides --output-tokens per record.
+    Optional "id" is kept for tracing only.
+
+    Returns (records, metadata). Raises ValueError with line number on bad input.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"prompt file not found: {p}")
+    try:
+        raw = p.read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"cannot read prompt file {p}: {exc}") from exc
+
+    records: list[dict[str, Any]] = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{p.name}:{line_no}: invalid JSON ({exc.msg})") from exc
+        if not isinstance(obj, dict):
+            raise ValueError(f"{p.name}:{line_no}: each line must be a JSON object")
+
+        raw_messages = obj.get("messages")
+        if raw_messages is not None:
+            if not isinstance(raw_messages, list) or not raw_messages:
+                raise ValueError(f"{p.name}:{line_no}: 'messages' must be a non-empty list")
+            messages: list[dict[str, str]] = []
+            for mi, m in enumerate(raw_messages):
+                if not isinstance(m, dict):
+                    raise ValueError(f"{p.name}:{line_no}: messages[{mi}] must be an object")
+                role = m.get("role")
+                content = m.get("content")
+                if not isinstance(role, str) or not role.strip():
+                    raise ValueError(f"{p.name}:{line_no}: messages[{mi}].role must be a non-empty string")
+                if not isinstance(content, str):
+                    raise ValueError(f"{p.name}:{line_no}: messages[{mi}].content must be a string")
+                item = {"role": role, "content": content}
+                if isinstance(m.get("name"), str) and m["name"]:
+                    item["name"] = m["name"]
+                messages.append(item)
+        elif isinstance(obj.get("prompt"), str) and obj["prompt"].strip():
+            messages = [{"role": "user", "content": obj["prompt"]}]
+        else:
+            raise ValueError(
+                f"{p.name}:{line_no}: need a non-empty 'prompt' string or a non-empty 'messages' list"
+            )
+
+        rec: dict[str, Any] = {"messages": messages}
+        if obj.get("max_tokens") is not None:
+            mt = obj["max_tokens"]
+            if isinstance(mt, bool) or not isinstance(mt, int) or mt <= 0:
+                raise ValueError(f"{p.name}:{line_no}: 'max_tokens' must be a positive integer")
+            rec["max_tokens"] = mt
+        if isinstance(obj.get("id"), (str, int)):
+            rec["id"] = str(obj["id"])
+        records.append(rec)
+
+    if not records:
+        raise ValueError(f"{p.name}: no requests found (file is empty)")
+
+    meta = {
+        "type": "jsonl",
+        "name": p.name,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "records": len(records),
+        "multi_turn_records": sum(1 for r in records if len(r["messages"]) > 1),
+        "max_tokens_overrides": sum(1 for r in records if "max_tokens" in r),
+    }
+    return records, meta
+
+
+def request_for_index(
+    args: argparse.Namespace, request_index: int
+) -> tuple[str | None, list[dict[str, str]] | None, int]:
+    """Return (prompt, messages, max_tokens) for a request index.
+
+    Dataset replay (args.prompt_records) cycles through records in order; otherwise
+    a synthetic single-turn prompt is generated with the existing prompt settings.
+    """
+    records = getattr(args, "prompt_records", None)
+    if records:
+        rec = records[request_index % len(records)]
+        max_tokens = int(rec.get("max_tokens") or args.output_tokens)
+        return None, rec["messages"], max_tokens
+    prompt = make_prompt(
+        args.input_tokens,
+        seed=args.seed,
+        request_index=request_index,
+        mode=args.prompt_mode,
+        style=args.prompt_style,
+    )
+    return prompt, None, int(args.output_tokens)
+
+
 def percentile(xs: list[float], p: float) -> float:
     """Nearest-rank percentile; returns 0.0 for an empty sample."""
     if not xs:
@@ -122,21 +235,24 @@ async def one_request(
     session: aiohttp.ClientSession,
     base_url: str,
     model: str,
-    prompt: str,
+    prompt: str | None,
     max_tokens: int,
     timeout_s: float,
     api_key: str = "",
+    *,
+    messages: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     url = chat_completions_url(base_url)
+    chat_messages = messages if messages is not None else [{"role": "user", "content": prompt or ""}]
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": chat_messages,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.0"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.3"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -293,22 +409,17 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
 
     async with aiohttp.ClientSession(connector=connector) as session:
         async def worker(i: int) -> None:
-            prompt = make_prompt(
-                args.input_tokens,
-                seed=args.seed,
-                request_index=i,
-                mode=args.prompt_mode,
-                style=args.prompt_style,
-            )
+            prompt, messages, max_tokens = request_for_index(args, i)
             async with sem:
                 r = await one_request(
                     session,
                     args.base_url,
                     args.model,
                     prompt,
-                    args.output_tokens,
+                    max_tokens,
                     args.timeout,
                     args.api_key,
+                    messages=messages,
                 )
                 results.append(r)
 
@@ -357,22 +468,17 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
     async with aiohttp.ClientSession(connector=connector) as session:
         async def worker(i: int) -> None:
             nonlocal active
-            prompt = make_prompt(
-                args.input_tokens,
-                seed=args.seed,
-                request_index=i,
-                mode=args.prompt_mode,
-                style=args.prompt_style,
-            )
+            prompt, messages, max_tokens = request_for_index(args, i)
             try:
                 r = await one_request(
                     session,
                     args.base_url,
                     args.model,
                     prompt,
-                    args.output_tokens,
+                    max_tokens,
                     args.timeout,
                     args.api_key,
+                    messages=messages,
                 )
                 results.append(r)
             finally:
@@ -459,12 +565,27 @@ async def run(args: argparse.Namespace) -> int:
         args.concurrency_values = parse_concurrency(args.concurrency)
         args.request_rate_values = []
 
+    prompt_records = getattr(args, "prompt_records", None)
+    prompt_meta = getattr(args, "prompt_meta", None)
+    effective_prompt_mode = "dataset" if prompt_records else args.prompt_mode
+
     if args.warmup > 0:
-        prompt = make_prompt(64, seed=args.seed, mode="shared", style=args.prompt_style)
+        warm_prompt: str | None = make_prompt(64, seed=args.seed, mode="shared", style=args.prompt_style)
+        warm_messages: list[dict[str, str]] | None = None
+        if prompt_records:
+            warm_prompt = None
+            warm_messages = prompt_records[0]["messages"]
         async with aiohttp.ClientSession() as session:
             for _ in range(args.warmup):
                 await one_request(
-                    session, args.base_url, args.model, prompt, 16, args.timeout, args.api_key
+                    session,
+                    args.base_url,
+                    args.model,
+                    warm_prompt,
+                    16,
+                    args.timeout,
+                    args.api_key,
+                    messages=warm_messages,
                 )
 
     out: dict[str, Any] = {
@@ -473,8 +594,9 @@ async def run(args: argparse.Namespace) -> int:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "model": args.model,
         "base_url": args.base_url,
-        "prompt_mode": args.prompt_mode,
+        "prompt_mode": effective_prompt_mode,
         "prompt_style": args.prompt_style,
+        "prompt_file": prompt_meta,
         "input_tokens_approx": args.input_tokens,
         "output_tokens": args.output_tokens,
         "num_prompts": args.num_prompts if load_mode == "closed" else None,
@@ -557,6 +679,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cooldown", type=float, default=0.0)
     ap.add_argument("--prompt-mode", choices=("shared", "varied"), default="shared")
     ap.add_argument("--prompt-style", choices=("words", "instruct"), default="words")
+    ap.add_argument("--prompt-file", default="",
+                    help="JSONL workload to replay (single-turn 'prompt' or multi-turn 'messages' records)")
     ap.add_argument("--slo-ttft-ms", type=float, default=0.0,
                     help="optional TTFT SLO in ms; 0 disables SLO/goodput reporting")
     ap.add_argument("--slo-tpot-ms", type=float, default=0.0,
@@ -586,6 +710,13 @@ def main() -> int:
         raise SystemExit("--timeout must be > 0")
     if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0:
         raise SystemExit("--slo-ttft-ms and --slo-tpot-ms must be >= 0 (0 disables)")
+    args.prompt_records = None
+    args.prompt_meta = None
+    if args.prompt_file:
+        try:
+            args.prompt_records, args.prompt_meta = load_prompt_file(args.prompt_file)
+        except ValueError as exc:
+            raise SystemExit(f"--prompt-file: {exc}") from exc
     return asyncio.run(run(args))
 
 
