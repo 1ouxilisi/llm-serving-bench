@@ -17,7 +17,9 @@
 #   TOOL_DELAY_JITTER_MS=0  (uniform +/- ms jitter around each simulated tool delay, deterministic per request from SEED)
 #   TOOL_EXEC_MODE=parallel|sequential  (multiple tool calls in one assistant turn: max delay or sum of delays)
 #   MAX_RETRIES=0  RETRY_BACKOFF_MS=100  RETRY_BACKOFF_MAX_MS=2000  (optional transient-failure retries per HTTP round)
+#   STRICT_STREAM=0  (treat streams missing [DONE] or finish_reason as truncated failures)
 #   MOCK_FAIL_COUNT=0  MOCK_FAIL_STATUS=429  (mock mode only: inject HTTP errors for the first N chat requests)
+#   MOCK_TRUNCATE_COUNT=0  (mock mode only: omit final chunk + [DONE] for first N streaming requests)
 #   LOAD_MODE=closed|open  REQUEST_RATES="2,4,8"  DURATION=5  ARRIVAL_PROCESS=constant|poisson
 #   SOAK_SECONDS=0  (closed mode: if > 0, run each concurrency level for this many seconds instead of NUM_PROMPTS)
 #   BUCKET_SECONDS=0  (if > 0, emit per-bucket series + stability stats; works in closed and open modes)
@@ -44,6 +46,8 @@ MOCK_PREFILL_MS="${MOCK_PREFILL_MS:-30}"
 MOCK_TOKEN_MS="${MOCK_TOKEN_MS:-2}"
 MOCK_FAIL_COUNT="${MOCK_FAIL_COUNT:-0}"
 MOCK_FAIL_STATUS="${MOCK_FAIL_STATUS:-429}"
+MOCK_TRUNCATE_COUNT="${MOCK_TRUNCATE_COUNT:-0}"
+STRICT_STREAM="${STRICT_STREAM:-0}"
 SLO_TTFT_MS="${SLO_TTFT_MS:-0}"
 SLO_TPOT_MS="${SLO_TPOT_MS:-0}"
 LOAD_MODE="${LOAD_MODE:-closed}"
@@ -128,6 +132,7 @@ if [[ "$MODE" == "mock" ]]; then
   MOCK_LOG="${RESULTS_DIR}/mock_server.log"
   MOCK_PREFILL_MS="$MOCK_PREFILL_MS" MOCK_TOKEN_MS="$MOCK_TOKEN_MS" \
     MOCK_FAIL_COUNT="$MOCK_FAIL_COUNT" MOCK_FAIL_STATUS="$MOCK_FAIL_STATUS" \
+    MOCK_TRUNCATE_COUNT="$MOCK_TRUNCATE_COUNT" \
     python3 -m uvicorn tools.mock_server:app --host "$HOST" --port "$PORT" --log-level warning \
     >"$MOCK_LOG" 2>&1 &
   MOCK_PID=$!
@@ -189,6 +194,9 @@ for tp in $TPS; do
     fi
     if [[ "$MAX_RETRIES" != "0" ]]; then
       bench_args+=(--max-retries "$MAX_RETRIES" --retry-backoff-ms "$RETRY_BACKOFF_MS" --retry-backoff-max-ms "$RETRY_BACKOFF_MAX_MS")
+    fi
+    if [[ "$STRICT_STREAM" == "1" ]]; then
+      bench_args+=(--strict-stream)
     fi
     if [[ "$BUCKET_SECONDS" != "0" ]]; then
       bench_args+=(--bucket-seconds "$BUCKET_SECONDS")

@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/github/license/1ouxilisi/llm-serving-bench)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
-面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，支持**闭环并发**、**开环到达率**、**持续压测（soak）与时间序列稳定性分桶**，可用 **JSONL 自定义流量回放（单轮/多轮对话、可选 tools 工具调用与多轮工具回路）**，并比较 **TP scaling × prefix caching × 并发/请求率曲线**；支持 **SLO goodput**、**vLLM Prometheus 服务端指标采样（档级汇总 + 逐桶对齐）** 与 **基线回归 + 稳定性 + 服务端门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、目标 RPS 下能不能达标、真实流量下的延迟如何、长时间跑会不会退化、这次改动有没有退化、服务端 KV cache / 队列 / 前缀缓存命中如何、每个时间桶里服务端 token 速率和队列怎么变、工具调用负载下响应是否正常返回 tool_calls、多轮工具回路能否走通、模拟工具耗时后模型与端到端耗时各占多少、遇到 429/5xx 等瞬态失败时重试能否恢复以及失败集中在哪一类”。
+面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，支持**闭环并发**、**开环到达率**、**持续压测（soak）与时间序列稳定性分桶**，可用 **JSONL 自定义流量回放（单轮/多轮对话、可选 tools 工具调用与多轮工具回路）**，并比较 **TP scaling × prefix caching × 并发/请求率曲线**；支持 **SLO goodput**、**vLLM Prometheus 服务端指标采样（档级汇总 + 逐桶对齐）** 与 **基线回归 + 稳定性 + 服务端门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、目标 RPS 下能不能达标、真实流量下的延迟如何、长时间跑会不会退化、这次改动有没有退化、服务端 KV cache / 队列 / 前缀缓存命中如何、每个时间桶里服务端 token 速率和队列怎么变、工具调用负载下响应是否正常返回 tool_calls、多轮工具回路能否走通、模拟工具耗时后模型与端到端耗时各占多少、遇到 429/5xx 等瞬态失败时重试能否恢复、失败集中在哪一类、流式响应是否以 [DONE] 和 finish_reason 完整收尾”。
 
-当前版本：**v0.13.0**（2026-12-27）。新增**瞬态失败重试与失败分类**：`--max-retries N` 允许在每个 HTTP 轮次、尚未流出任何 token 前对可重试失败（HTTP 408/429/500/502/503/504 或连接/传输异常）按指数退避重试（`--retry-backoff-ms`，上限 `--retry-backoff-max-ms`），每个请求记录 `attempts`/`retries`，档位汇总新增 `error_kinds`、`retried_requests`、`total_retries`、`retry_rate`、`avg_retries`；报告与 summary 同步展示失败分类和重试策略，bench schema 升至 2.11，gate schema 仍为 1.2。mock server 支持注入前 N 个请求的瞬态 HTTP 错误（`MOCK_FAIL_COUNT`/`MOCK_FAIL_STATUS`），`make mock-retry` 与 CI 已覆盖 429 重试恢复及重试耗尽路径。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+当前版本：**v0.14.0**（2026-12-27）。新增**流完整性与截断检测**：每轮流式响应记录是否同时收到 `[DONE]` 与 `finish_reason`，默认宽松模式保留成功口径但统计 `truncated_requests`/`truncated_rate`；`--strict-stream` 将已输出 token 但缺少结束标记的流判为 `error_kind="truncated"`（不重试）。报告新增 `truncated @peak` 列与截断说明，summary 保留 `strict_stream`/`truncated_breakdown`，bench schema 升至 2.12，gate schema 仍为 1.2。mock server 支持 `MOCK_TRUNCATE_COUNT` 注入截断流，`make mock-truncated` 与 CI 已覆盖严格/宽松两条路径。本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
 
 ## 核心结论（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct）
 
@@ -77,6 +77,13 @@ make mock-tool-jitter
 ```bash
 make mock-retry
 # 等价于：MOCK=1 WARMUP=0 TPS=1 CONCURRENCY=1 NUM_PROMPTS=4 MAX_RETRIES=2 RETRY_BACKOFF_MS=1 RETRY_BACKOFF_MAX_MS=10 MOCK_FAIL_COUNT=2 MOCK_FAIL_STATUS=429 RESULTS_DIR=results/mock-retry PORT=18017 bash run_all.sh
+```
+
+严格流完整性（截断流）mock 冒烟：
+
+```bash
+make mock-truncated
+# 等价于：MOCK=1 WARMUP=0 TPS=1 CONCURRENCY=1 NUM_PROMPTS=4 STRICT_STREAM=1 MOCK_TRUNCATE_COUNT=1 RESULTS_DIR=results/mock-truncated PORT=18018 bash run_all.sh
 ```
 
 持续压测 + 时间序列 mock 冒烟：
@@ -294,6 +301,22 @@ python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruc
 - 失败分类取值：`http_429`、`http_timeout`、`http_5xx`、`http_4xx`、`http_other`、`no_tokens`、`timeout`、`connect`、`stream`、`transport`、`other`。`analyze.py` 在存在重试或失败分类时于运行汇总表追加 `retries @peak` 列，并在表后列出 `Failure kinds (...)` 与 `Retry policy (...)`，summary runs 保留 `max_retries` / `retry_backoff_ms` / `retry_backoff_max_ms` 与 `error_breakdown`。
 - `tools/mock_server.py`（v2.3）支持 `MOCK_FAIL_COUNT=N` 与前 N 个聊天请求返回 `MOCK_FAIL_STATUS`（默认 429）注入瞬态失败；`make mock-retry`（PORT 18017）与 CI 冒烟覆盖“前两次 429 后恢复成功”和“持续 503 耗尽重试”两条路径。schema 升至 `2.11`，旧结果保持兼容。
 
+## 流完整性与截断检测（v0.14.0）
+
+OpenAI 兼容流正常结束通常同时带 `data: [DONE]` 与 `finish_reason`；如果服务端或代理提前断流，只看“已收到 token”会把半截响应误判为成功。v0.14.0 增加流级完成度跟踪：
+
+```bash
+python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+  --strict-stream --concurrency 1,4 --num-prompts 32 \
+  --tag strict_tp1_cache_on --out results/strict_tp1_cache_on.json
+```
+
+- 每轮 SSE 解析记录 `done_seen`（是否收到 `[DONE]`）与 `finish_reason`，仅当两者同时出现时判定 `stream_complete=true`；多轮工具回路任一轮不完整即视为整请求不完整。
+- 默认不改变旧行为：缺少结束标记但已流出 token 的请求仍按成功统计，但档位新增 `truncated_requests` / `truncated_rate`；`analyze.py` 在存在截断时追加 `truncated @peak` 列与 `Truncated streams (...)` 说明，summary 增加 `truncated_breakdown`。
+- `--strict-stream` 开启后，已流出 token 但缺少 `[DONE]` 或 `finish_reason` 的流记为失败：`error_kind="truncated"`，不重试（避免重复执行），计入 `error_kinds` 与错误率；尚未收到 token 的流仍按原有 `no_tokens` 逻辑处理。
+- 顶层 JSON 新增 `strict_stream`；schema 升至 `2.12`，旧结果保持兼容。`tools/mock_server.py`（v2.4）支持 `MOCK_TRUNCATE_COUNT=N`，让前 N 个流式请求在输出 token 后省略最终 chunk 与 `[DONE]`；`make mock-truncated`（PORT 18018）与 CI 冒烟覆盖严格模式 3/4 成功、宽松模式 4/4 成功但 `truncated_rate=25%`。
+- 测试增至 59 项（Linux 59 passed）：新增截断流汇总、报告 `truncated @peak` 列与 summary `truncated_breakdown`、`one_request` 严格/宽松流完成判定，以及 mock 严格与宽松截断端到端。
+
 ## 生产验收：SLO goodput 与回归门禁（v0.3.0）
 
 ### 1) 带 SLO 的压测与 goodput
@@ -456,8 +479,10 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `PROMPT_FILE` | 空 | 可选 JSONL 流量回放路径（如 `examples/replay_sample.jsonl`、`examples/tool_replay_sample.jsonl`、`examples/tool_loop_sample.jsonl`、`examples/tool_loop_delay_sample.jsonl`）；记录可带 `tools` / `tool_choice` / `tool_results` / `tool_delays`；设置后覆盖合成 prompt 构造 |
 | `MAX_TOOL_ROUNDS` | `1` | >1 时透传 `--max-tool-rounds`，对返回 `tool_calls` 的请求回填 `tool_results` 并继续下一轮 |
 | `MAX_RETRIES` | `0` | >0 时透传 `--max-retries`，对每个 HTTP 轮次在首个 token 前重试瞬态失败（408/429/5xx 与连接/传输异常） |
+| `STRICT_STREAM` | `0` | `1` 时透传 `--strict-stream`，将缺少 `[DONE]` 或 `finish_reason` 的在途流判为 `truncated` 失败 |
 | `RETRY_BACKOFF_MS` / `RETRY_BACKOFF_MAX_MS` | `100` / `2000` | 指数退避基准与上限（毫秒） |
 | `MOCK_FAIL_COUNT` / `MOCK_FAIL_STATUS` | `0` / `429` | 仅 mock 模式：前 N 个聊天请求注入 HTTP 错误，用于验证重试与失败分类 |
+| `MOCK_TRUNCATE_COUNT` | `0` | 仅 mock 模式：前 N 个流式请求在输出 token 后省略最终 finish 帧与 `[DONE]`，用于验证截断检测 |
 | `TOOL_DELAY_MS` | `0` | >0 时透传 `--tool-delay-ms`，作为未配置 `tool_delays` 的工具的模拟执行延迟（毫秒） |
 | `TOOL_DELAY_JITTER_MS` | `0` | >0 时透传 `--tool-delay-jitter-ms`，对每个模拟工具延迟施加 ±jitter 均匀抖动（毫秒，裁剪到 0，按 SEED 确定性派生） |
 | `TOOL_EXEC_MODE` | `parallel` | `parallel`（同轮多 tool call 取最大等待）或 `sequential`（取等待之和） |
@@ -480,7 +505,7 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `GATE_BASELINE` | 空 | 设置后矩阵结束自动运行 `gate.py`，值为基线原始 JSON 路径 |
 | `GATE_CANDIDATE` | `${RESULTS_DIR}/${TAG_PREFIX}tp1_cache_on.json` | `GATE_BASELINE` 模式下要对比的候选原始 JSON |
 
-`bench.py` 额外参数：`--load-mode closed|open`、`--request-rate`、`--duration`、`--arrival-process constant|poisson`、`--prompt-file`、`--max-tool-rounds`、`--tool-delay-ms`、`--tool-delay-jitter-ms`、`--tool-exec-mode parallel|sequential`、`--max-retries`、`--retry-backoff-ms`、`--retry-backoff-max-ms`、`--soak-seconds`、`--bucket-seconds`、`--metrics-url`、`--metrics-interval`、`--api-key`（或 `OPENAI_API_KEY`）、`--timeout`、`--seed`、`--warmup`、`--cooldown`、`--prompt-mode`、`--prompt-style`、`--slo-ttft-ms`、`--slo-tpot-ms`、`--out`。
+`bench.py` 额外参数：`--load-mode closed|open`、`--request-rate`、`--duration`、`--arrival-process constant|poisson`、`--prompt-file`、`--max-tool-rounds`、`--tool-delay-ms`、`--tool-delay-jitter-ms`、`--tool-exec-mode parallel|sequential`、`--max-retries`、`--retry-backoff-ms`、`--retry-backoff-max-ms`、`--strict-stream`、`--soak-seconds`、`--bucket-seconds`、`--metrics-url`、`--metrics-interval`、`--api-key`（或 `OPENAI_API_KEY`）、`--timeout`、`--seed`、`--warmup`、`--cooldown`、`--prompt-mode`、`--prompt-style`、`--slo-ttft-ms`、`--slo-tpot-ms`、`--out`。
 
 ## 文件
 
@@ -488,14 +513,14 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 |---|---|
 | `LICENSE` | MIT 许可证 |
 | `CHANGELOG.md` | 版本变更与实测摘要 |
-| `Makefile` | 快捷命令：`make test` / `make mock` / `make mock-open` / `make mock-replay` / `make mock-tools` / `make mock-tool-loop` / `make mock-tool-delay` / `make mock-tool-jitter` / `make mock-retry` / `make mock-soak` / `make gate BASELINE=... CANDIDATE=...` / `make gate-example` / `make dry-run` |
+| `Makefile` | 快捷命令：`make test` / `make mock` / `make mock-open` / `make mock-replay` / `make mock-tools` / `make mock-tool-loop` / `make mock-tool-delay` / `make mock-tool-jitter` / `make mock-retry` / `make mock-truncated` / `make mock-soak` / `make gate BASELINE=... CANDIDATE=...` / `make gate-example` / `make dry-run` |
 | `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + closed/open/replay/tool-calling/tool-loop/tool-delay/tool-delay-jitter/retry/soak（含服务端 metrics 与逐桶对齐）mock 矩阵 + 门禁冒烟（稳定性/服务端阈值用确定性夹具，live soak 产物做宽松阈值冒烟） |
 | `serve.sh` | Docker 起 vLLM；支持 TP / cache / GPUs / 启动参数 / `--dry-run`，等待 `/health` 并打印日志诊断 |
-| `bench.py` | 异步流式压测；closed 并发与持续压测、open 到达率（constant/Poisson）、JSONL 单轮/多轮/tool-calling（`tools` + `tool_choice`，解析流式 `tool_calls`）与多轮工具回路（`--max-tool-rounds` + `tool_results` 回填 `role=tool` + `tool_delays`/`--tool-delay-ms` 模拟工具耗时与模型/工具耗时拆分，`--tool-delay-jitter-ms` 确定性抖动，`--tool-exec-mode parallel|sequential`）流量回放、时间序列分桶与稳定性统计、可选 Prometheus 服务端指标采样（档级汇总 + `server_series` 逐桶对齐）、TTFT/TPOT、吞吐、错误率、可选重试与失败分类（`--max-retries`/指数退避、`error_kinds`/`retry_rate`）、可选 SLO/goodput、原子写 JSON（schema 2.11） |
-| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线、开环请求率表、数据集回放标注（含 tools 数量）、`tool calls @peak` / `rounds @peak` / `tool wait @peak` / `retries @peak` 列、失败分类与重试策略说明、时间序列 soak 稳定性表、服务端 Prometheus 档级指标表与逐桶时间序列表、按 tag 去重保留最新 |
+| `bench.py` | 异步流式压测；closed 并发与持续压测、open 到达率（constant/Poisson）、JSONL 单轮/多轮/tool-calling（`tools` + `tool_choice`，解析流式 `tool_calls`）与多轮工具回路（`--max-tool-rounds` + `tool_results` 回填 `role=tool` + `tool_delays`/`--tool-delay-ms` 模拟工具耗时与模型/工具耗时拆分，`--tool-delay-jitter-ms` 确定性抖动，`--tool-exec-mode parallel|sequential`）流量回放、时间序列分桶与稳定性统计、可选 Prometheus 服务端指标采样（档级汇总 + `server_series` 逐桶对齐）、TTFT/TPOT、吞吐、错误率、可选重试与失败分类（`--max-retries`/指数退避、`error_kinds`/`retry_rate`）、流完整性与严格截断检测（`--strict-stream`、`truncated_requests`/`truncated_rate`）、可选 SLO/goodput、原子写 JSON（schema 2.12） |
+| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线、开环请求率表、数据集回放标注（含 tools 数量）、`tool calls @peak` / `rounds @peak` / `tool wait @peak` / `retries @peak` / `truncated @peak` 列、失败分类/重试策略/截断流说明、时间序列 soak 稳定性表、服务端 Prometheus 档级指标表与逐桶时间序列表、按 tag 去重保留最新 |
 | `gate.py` | 基线 vs 候选回归门禁：按并发档或请求率档比较吞吐跌幅、TTFT/TPOT p95 涨幅、错误率与 SLO 达成率阈值；候选带 soak stability 时追加吞吐漂移、TTFT p95 漂移、吞吐 CV、桶错误率与最低桶 SLO 检查；可选服务端阈值（前缀缓存命中率下限、峰值 KV cache 上限、抢占计数上限），输出 Markdown/JSON 并以退出码判定 |
 | `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；`LOAD_MODE=closed|open` 切换负载模型，自动清理容器/子进程并生成报告；可选自动回归门禁 |
-| `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`，以及 vLLM 风格 `/metrics`）；请求带非空 `tools` 且 `tool_choice != "none"` 时改为流式返回 `delta.tool_calls`（`finish_reason="tool_calls"`）；消息里已有 `role="tool"` 时改为返回普通文本，模拟工具回路收尾；支持 `MOCK_FAIL_COUNT`/`MOCK_FAIL_STATUS` 注入瞬态 HTTP 失败 |
+| `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`，以及 vLLM 风格 `/metrics`）；请求带非空 `tools` 且 `tool_choice != "none"` 时改为流式返回 `delta.tool_calls`（`finish_reason="tool_calls"`）；消息里已有 `role="tool"` 时改为返回普通文本，模拟工具回路收尾；支持 `MOCK_FAIL_COUNT`/`MOCK_FAIL_STATUS` 注入瞬态 HTTP 失败、`MOCK_TRUNCATE_COUNT` 注入截断流 |
 | `tools/wait_gpu_and_bench.ps1` | 等待本机安全回归结束 + GPU 空闲，卸载 Ollama，自动跑独占 vLLM 压测并写报告（需连续 5 分钟无 runner） |
 | `tools/gap_bench.ps1` | 短空隙守候：等 15s 无 runner 即起 eager vLLM；runner 回来立即中止自己的 vLLM，不杀其他任务 |
 | `tools/run_vllm_cudagraph.ps1` | 干净窗口一次性跑默认 CUDA Graph vLLM 压测并生成报告 |
@@ -505,7 +530,7 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `examples/tool_loop_sample.jsonl` | 2 条多轮工具回路示例（单轮 + 多轮 messages，均带 `tools`、`tool_results` 与 `max_tokens` 覆盖），用于 `make mock-tool-loop` 与 CI |
 | `examples/tool_loop_delay_sample.jsonl` | 2 条带工具延迟的多轮工具回路示例（`get_weather` 80ms、`lookup_order` 30ms，均带 `tools`、`tool_results` 与 `max_tokens` 覆盖），用于 `make mock-tool-delay` / `make mock-tool-jitter` 与 CI |
 | `examples/gate_soak_base.json` / `examples/gate_soak_candidate.json` | 确定性门禁夹具：带 `stability` 与 `server_metrics` 的 soak 基线/候选（候选轻微退化且在各阈值内），用于 `make gate-example` 与 CI 门禁冒烟，避免真实压测计时抖动 |
-| `tests/test_bench.py` | 55 项测试：分位数、prompt 两种风格、JSONL 流量加载与循环选取、`tools`/`tool_choice`/`tool_results`/`tool_delays` 加载校验与 `_delta_token_signal` 解析、`_merge_tool_call_delta` 分片拼接、`_tool_round_wait_ms` 并行取最大/串行求和/默认回退/抖动确定性/非法执行模式、tool call 档位指标、多轮回路指标（`avg_rounds`/`tool_loop_requests`）与工具延迟指标（`avg_tool_wait_ms`/`avg_model_latency_ms`/`avg_model_tpot_ms`）、SLO/goodput、开环到达计划与汇总、时间序列分桶/漂移/部分桶处理、Prometheus 解析与服务端指标汇总、服务端逐桶对齐（首桶/跨桶/空桶/partial）、报告 SLO/开环/数据集/工具调用列/`rounds @peak` 列/`tool wait @peak` 列/时间序列/服务端指标/服务端逐桶标注、失败分类与指数退避辅助、档位 `error_kinds`/重试统计、`one_request` 重试/非重试/耗尽路径、报告 `retries @peak` 与失败分类说明、gate 通过/回归/缺失档位（closed & open）/稳定性项/服务端阈值、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open/replay/tool-calling/tool-loop/tool-delay/tool-delay-jitter/retry/soak（含 metrics 与 server_series）mock 端到端 |
+| `tests/test_bench.py` | 59 项测试：分位数、prompt 两种风格、JSONL 流量加载与循环选取、`tools`/`tool_choice`/`tool_results`/`tool_delays` 加载校验与 `_delta_token_signal` 解析、`_merge_tool_call_delta` 分片拼接、`_tool_round_wait_ms` 并行取最大/串行求和/默认回退/抖动确定性/非法执行模式、tool call 档位指标、多轮回路指标（`avg_rounds`/`tool_loop_requests`）与工具延迟指标（`avg_tool_wait_ms`/`avg_model_latency_ms`/`avg_model_tpot_ms`）、SLO/goodput、开环到达计划与汇总、时间序列分桶/漂移/部分桶处理、Prometheus 解析与服务端指标汇总、服务端逐桶对齐（首桶/跨桶/空桶/partial）、报告 SLO/开环/数据集/工具调用列/`rounds @peak` 列/`tool wait @peak` 列/时间序列/服务端指标/服务端逐桶标注、失败分类与指数退避辅助、档位 `error_kinds`/重试统计、`one_request` 重试/非重试/耗尽路径、报告 `retries @peak` 与失败分类说明、流截断汇总与严格模式判定、报告 `truncated @peak`/summary `truncated_breakdown`、gate 通过/回归/缺失档位（closed & open）/稳定性项/服务端阈值、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open/replay/tool-calling/tool-loop/tool-delay/tool-delay-jitter/retry/truncated/soak（含 metrics 与 server_series）mock 端到端 |
 
 ## 验证
 
@@ -520,6 +545,7 @@ make mock-tool-loop           # 多轮工具回路 mock 4 个点，0 失败，to
 make mock-tool-delay          # 工具延迟模拟 mock 4 个点，0 失败，avg_rounds=2.00、avg_tool_wait_ms=55.0，生成 results/mock-tool-delay/report.md
 make mock-tool-jitter         # 工具延迟抖动 + 串行模式 mock 4 个点，0 失败，avg_tool_wait_ms=55.1，生成 results/mock-tool-jitter/report.md
 make mock-retry               # 瞬态失败重试 mock 2 个点：前 2 次 429 后恢复，1 req / 2 retry，0 失败，生成 results/mock-retry/report.md
+make mock-truncated           # 严格流完整性 mock：前 1 个流截断，3/4 成功，error_kinds.truncated=1，生成 results/mock-truncated/report.md
 make mock-soak                # 持续压测 + 时间序列 + Prometheus 服务端指标（含逐桶 server_series）mock 矩阵，0 失败，生成 results/mock-soak/report.md
 python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Makefile 快捷跑
 ```
@@ -538,4 +564,5 @@ python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Ma
 - 时间序列按请求完成时间分桶：`output_tps`/`rps` 为桶内完成请求的吞吐/请求率（按桶实际时长归一化）；长输出请求的延迟会落在完成桶而不是发起桶。稳定性统计只使用完整非空桶，末尾 `partial` 桶只展示不参与 CV/漂移；桶内样本很少时 p95 波动大，长 soak 建议桶宽 ≥ 10s。
 - 客户端 soak 指标不含 GPU 显存/温度/进程 RSS；`--metrics-url` 可补充 vLLM 服务端 Prometheus 指标（队列、KV cache、前缀缓存命中、抢占计数、服务端 token 速率）：档级汇总在 `server_metrics`，同时开启 `--bucket-seconds` 时额外输出 `server_series` 逐桶对齐。逐桶值由抓取快照时间戳近似对齐（建议 `--metrics-interval ≤ --bucket-seconds`），某桶无采样时指标为 null/n/a；指标识别依赖服务端实际暴露的指标名与 vLLM 版本（未识别时会在 `server_metrics.warnings` 中提示）。
 - 重试仅覆盖“尚未收到任何 token”的瞬态失败，已经流出 token 后的断流不会重试；`--max-retries` 按每个 HTTP 轮次计，多轮工具回路最多可产生 `(max_retries + 1) × 轮数` 次 HTTP 发送。重试成功请求按最终成功计入吞吐/SLO，延迟包含失败尝试与退避等待；失败分类依赖客户端异常类型与 HTTP 状态码，不解析服务端错误 body 语义。
+- 流完整性依赖上游遵循 OpenAI 流式约定：`--strict-stream` 要求同时出现 `data: [DONE]` 与 `finish_reason`，某些代理会剥离 `[DONE]` 或仅靠连接关闭收尾，此时严格模式会把完整响应误判为截断；默认宽松模式只统计 `truncated_requests` 不改变成功率。多轮工具回路按轮检查，任一轮不完整则整请求标记不完整；已流出 token 后的截断不重试。
 - SLO 阈值因业务而异：`--slo-ttft-ms`/`--slo-tpot-ms` 默认关闭（0），未启用时报告不显示 SLO 列；`slo_attainment` 的分母包含失败请求。

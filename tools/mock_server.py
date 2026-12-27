@@ -17,6 +17,7 @@ Env:
   MOCK_TOKEN_MS=4      simulated inter-token delay
   MOCK_FAIL_COUNT=0    return an HTTP error for the first N chat requests
   MOCK_FAIL_STATUS=429 status code used for injected transient failures
+  MOCK_TRUNCATE_COUNT=0  omit final chunk and [DONE] for first N streaming requests
 """
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-app = FastAPI(title="llm-serving-bench mock server", version="2.3")
+app = FastAPI(title="llm-serving-bench mock server", version="2.4")
 
 _METRICS: dict[str, int] = {
     "prompt_tokens": 0,
@@ -41,6 +42,7 @@ _METRICS: dict[str, int] = {
 _IN_FLIGHT = 0
 _FAIL_REMAINING = max(0, int(os.getenv("MOCK_FAIL_COUNT", "0") or 0))
 _FAIL_STATUS = int(os.getenv("MOCK_FAIL_STATUS", "429") or 429)
+_TRUNCATE_REMAINING = max(0, int(os.getenv("MOCK_TRUNCATE_COUNT", "0") or 0))
 
 
 def _prefill_s() -> float:
@@ -105,7 +107,7 @@ def _tool_name(tools: list[Any]) -> str:
 
 @app.post("/v1/chat/completions")
 async def chat(req: Request):
-    global _FAIL_REMAINING
+    global _FAIL_REMAINING, _TRUNCATE_REMAINING
     try:
         body: dict[str, Any] = await req.json()
     except Exception:
@@ -125,6 +127,10 @@ async def chat(req: Request):
     n = max(1, int(body.get("max_tokens") or 32))
     model = str(body.get("model") or "mock")
     stream = bool(body.get("stream", False))
+    truncate = False
+    if stream and _TRUNCATE_REMAINING > 0:
+        _TRUNCATE_REMAINING -= 1
+        truncate = True
     created = int(time.time())
     tools = body.get("tools") if isinstance(body.get("tools"), list) else []
     # A request that already carries a role="tool" result is the follow-up round
@@ -189,6 +195,9 @@ async def chat(req: Request):
                 }
                 yield f"data: {json.dumps(chunk)}\n\n"
                 await asyncio.sleep(_token_s())
+            if truncate:
+                _METRICS["generation_tokens"] += n
+                return
             last = {
                 "id": "mock-chatcmpl",
                 "object": "chat.completion.chunk",

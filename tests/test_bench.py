@@ -771,7 +771,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -875,6 +875,74 @@ def test_report_retry_column_and_failure_breakdown():
     row = summary["runs"][0]
     assert row["max_retries"] == 2 and row["retry_backoff_ms"] == 100.0
     assert row["error_breakdown"] == [{"level": "c=1", "error_kinds": {"http_429": 1}}]
+
+
+def test_summarize_level_truncated_streams():
+    results = [
+        {"ok": False, "err": "incomplete stream", "error_kind": "truncated",
+         "stream_complete": False, "retries": 0, "latency_ms": 10.0},
+        {"ok": True, "ttft_ms": 1.0, "tpot_ms": 1.0, "latency_ms": 2.0, "tokens": 1,
+         "stream_complete": False, "retries": 0},
+        {"ok": True, "ttft_ms": 1.0, "tpot_ms": 1.0, "latency_ms": 2.0, "tokens": 1,
+         "stream_complete": True, "retries": 0},
+    ]
+    s = bench.summarize_level(2, results, 1.0, 8)
+    assert s["truncated_requests"] == 2
+    assert s["truncated_rate"] == 0.6667
+    assert s["error_kinds"] == {"truncated": 1}
+    legacy = bench.summarize_level(1, [
+        {"ok": True, "ttft_ms": 1.0, "tpot_ms": 1.0, "latency_ms": 2.0, "tokens": 1},
+    ], 1.0, 8)
+    assert legacy["truncated_requests"] == 0 and legacy["truncated_rate"] == 0.0
+
+
+def test_report_truncated_column_and_breakdown():
+    lv = _level(1, 100.0, 200.0, n=4, fail=1)
+    lv.update({
+        "error_kinds": {"truncated": 1},
+        "truncated_requests": 1,
+        "truncated_rate": 0.25,
+    })
+    run = _fake_run("tp1_cache_on", [lv])
+    run.update({"strict_stream": True})
+    report, summary = analyze.build_report([run])
+    assert "truncated @peak" in report
+    assert "25.0%" in report
+    assert "Truncated streams (tp1_cache_on c=1): 1/4 (25.0%)" in report
+    row = summary["runs"][0]
+    assert row["strict_stream"] is True
+    assert row["truncated_breakdown"] == [
+        {"level": "c=1", "truncated_requests": 1, "n": 4, "truncated_rate": 0.25}
+    ]
+
+
+def test_one_request_strict_stream_completion(monkeypatch):
+    async def fake_incomplete(session, url, payload, headers, timeout_s, t0, round_idx):
+        return {"ok": True, "ttft_ms": 3.0, "chunks": 1, "usage_tokens": 1,
+                "usage_prompt_tokens": 2, "content": "x", "tool_calls": {},
+                "finish_reason": None, "done_seen": False, "stream_complete": False}
+
+    monkeypatch.setattr(bench, "_stream_round", fake_incomplete)
+    lenient = asyncio.run(bench.one_request(None, "http://example", "m", "hi", 4, 5.0))
+    assert lenient["ok"] is True and lenient["stream_complete"] is False
+    strict = asyncio.run(bench.one_request(
+        None, "http://example", "m", "hi", 4, 5.0, strict_stream=True,
+    ))
+    assert strict["ok"] is False and strict["error_kind"] == "truncated"
+    assert strict["stream_complete"] is False
+    assert strict["attempts"] == 1 and strict["retries"] == 0
+    assert "incomplete stream" in strict["err"]
+
+    async def fake_complete(session, url, payload, headers, timeout_s, t0, round_idx):
+        return {"ok": True, "ttft_ms": 3.0, "chunks": 1, "usage_tokens": 1,
+                "usage_prompt_tokens": 2, "content": "x", "tool_calls": {},
+                "finish_reason": "stop", "done_seen": True, "stream_complete": True}
+
+    monkeypatch.setattr(bench, "_stream_round", fake_complete)
+    ok = asyncio.run(bench.one_request(
+        None, "http://example", "m", "hi", 4, 5.0, strict_stream=True,
+    ))
+    assert ok["ok"] is True and ok["stream_complete"] is True
 
 
 def test_one_request_retry_loop_with_fake_stream(monkeypatch):
@@ -1125,7 +1193,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -1181,7 +1249,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -1235,7 +1303,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
@@ -1321,7 +1389,7 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "tool_replay_sample.jsonl"
@@ -1554,7 +1622,7 @@ def test_end_to_end_mock_tool_delay_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["max_tool_rounds"] == 2 and data["tool_delay_ms"] == 10.0
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["tool_records"] == 2
@@ -1613,7 +1681,7 @@ def test_end_to_end_mock_tool_delay_jitter_sequential(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["tool_delay_jitter_ms"] == 5.0
         assert data["tool_exec_mode"] == "sequential"
         assert data["tool_delay_ms"] is None
@@ -1660,7 +1728,7 @@ def test_end_to_end_mock_tool_loop_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["max_tool_rounds"] == 3
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["multi_turn_records"] == 1
@@ -1723,7 +1791,7 @@ def test_end_to_end_mock_retry_transient_failure(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.11"
+        assert data["schema_version"] == "2.12"
         assert data["max_retries"] == 2
         assert data["retry_backoff_ms"] == 1.0 and data["retry_backoff_max_ms"] == 5.0
         level = data["levels"][0]
@@ -1791,3 +1859,88 @@ def test_end_to_end_mock_retry_exhausted_error_kinds(tmp_path):
             server.wait(timeout=5)
         except subprocess.TimeoutExpired:
             server.kill()
+
+def test_end_to_end_mock_strict_stream_truncation(tmp_path):
+    def start_server(truncate_count: str):
+        port = _free_port()
+        env = os.environ.copy()
+        env["MOCK_PREFILL_MS"] = "1"
+        env["MOCK_TOKEN_MS"] = "0"
+        env["MOCK_TRUNCATE_COUNT"] = truncate_count
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+             "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        _wait_health(port)
+        return proc, port, env
+
+    def stop_server(proc):
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    server, port, env = start_server("1")
+    try:
+        strict_out = tmp_path / "strict.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--strict-stream", "--concurrency", "1", "--num-prompts", "4",
+             "--output-tokens", "8", "--warmup", "0",
+             "--tag", "mock_tp1_cache_on", "--out", str(strict_out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        strict_data = json.loads(strict_out.read_text(encoding="utf-8"))
+        assert strict_data["schema_version"] == "2.12"
+        assert strict_data["strict_stream"] is True
+        strict_level = strict_data["levels"][0]
+        assert strict_level["ok"] == 3 and strict_level["fail"] == 1
+        assert strict_level["error_kinds"] == {"truncated": 1}
+        assert strict_level["truncated_requests"] == 1
+        assert strict_level["truncated_rate"] == 0.25
+    finally:
+        stop_server(server)
+
+    server, port, env = start_server("1")
+    try:
+        lenient_out = tmp_path / "lenient.json"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--concurrency", "1", "--num-prompts", "4",
+             "--output-tokens", "8", "--warmup", "0",
+             "--tag", "mock_tp1_cache_off", "--out", str(lenient_out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        lenient_data = json.loads(lenient_out.read_text(encoding="utf-8"))
+        assert lenient_data["strict_stream"] is False
+        lenient_level = lenient_data["levels"][0]
+        assert lenient_level["ok"] == 4 and lenient_level["fail"] == 0
+        assert lenient_level["error_kinds"] == {}
+        assert lenient_level["truncated_requests"] == 1
+        assert lenient_level["truncated_rate"] == 0.25
+    finally:
+        stop_server(server)
+
+    report_path = tmp_path / "report.md"
+    proc3 = subprocess.run(
+        [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+         "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+        cwd=ROOT, capture_output=True, text=True, timeout=30,
+    )
+    assert proc3.returncode == 0, proc3.stderr + proc3.stdout
+    report = report_path.read_text(encoding="utf-8")
+    assert "truncated @peak" in report
+    assert "Failure kinds (mock_tp1_cache_on c=1): truncated=1" in report
+    assert "Truncated streams (mock_tp1_cache_on c=1): 1/4 (25.0%)" in report
+    assert "Truncated streams (mock_tp1_cache_off c=1): 1/4 (25.0%)" in report
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    by_tag = {row["tag"]: row for row in summary["runs"]}
+    assert by_tag["mock_tp1_cache_on"]["strict_stream"] is True
+    assert by_tag["mock_tp1_cache_on"]["truncated_breakdown"][0]["truncated_requests"] == 1
+    assert by_tag["mock_tp1_cache_off"]["strict_stream"] is False

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.14.0 — 2026-12-27
+
+- `bench.py` 流完整性跟踪：`_stream_round` 记录 `[DONE]` 与 `finish_reason`，仅两者同时出现时 `stream_complete=true`；成功请求保留该字段，多轮工具回路任一轮不完整即整请求不完整。新增 `--strict-stream`：已流出 token 但缺少 `[DONE]` 或 `finish_reason` 时记为失败 `error_kind="truncated"`（不重试）；默认宽松模式保持原成功口径。档位新增 `truncated_requests`/`truncated_rate`；顶层新增 `strict_stream`；schema 升至 `2.12`，User-Agent 升至 `llm-serving-bench/2.12`。
+- `analyze.py`：存在截断流时运行汇总追加 `truncated @peak` 列，表后输出 `Truncated streams (...)`；summary runs 保留 `strict_stream` 与 `truncated_breakdown`。
+- `tools/mock_server.py`（v2.4）新增 `MOCK_TRUNCATE_COUNT`，对前 N 个流式请求在输出 token 后省略最终 finish 帧与 `[DONE]`；`run_all.sh` 新增 `STRICT_STREAM`/`MOCK_TRUNCATE_COUNT`；Makefile 新增 `make mock-truncated`（PORT 18018）；CI 新增 strict-stream 截断冒烟步骤（PORT 18009）。
+- 测试增至 59 项（Linux 59 passed）：新增截断流汇总与旧结果兼容、报告 `truncated @peak`/说明/summary、`one_request` 宽松/严格流完成判定，以及 mock 严格截断与宽松截断双端到端。
+
 ## v0.13.0 — 2026-12-27
 
 ### Added

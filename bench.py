@@ -48,6 +48,9 @@ Notes:
     streamed (HTTP 408/429/5xx or transport errors) with exponential backoff
     (--retry-backoff-ms, capped by --retry-backoff-max-ms); failures are
     classified into error_kinds and each request records attempts/retries.
+  * Stream completion is tracked from [DONE] plus finish_reason; successful
+    requests missing either are reported as truncated. --strict-stream turns
+    such incomplete streams into failures (error_kind=truncated).
 """
 from __future__ import annotations
 
@@ -68,7 +71,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.11"
+SCHEMA_VERSION = "2.12"
 TOOL_EXEC_MODES = ("parallel", "sequential")
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_TOOL_RESULT = '{"ok":true}'
@@ -436,6 +439,7 @@ async def _stream_round(
     content_parts: list[str] = []
     tool_acc: dict[int, dict[str, Any]] = {}
     finish_reason: str | None = None
+    done_seen = False
     try:
         timeout = aiohttp.ClientTimeout(total=timeout_s, sock_connect=min(15.0, timeout_s))
         async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
@@ -456,6 +460,7 @@ async def _stream_round(
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    done_seen = True
                     break
                 try:
                     obj = json.loads(data)
@@ -499,6 +504,8 @@ async def _stream_round(
             "content": "".join(content_parts),
             "tool_calls": tool_acc,
             "finish_reason": finish_reason,
+            "done_seen": done_seen,
+            "stream_complete": bool(done_seen and finish_reason is not None),
         }
     except Exception as exc:  # noqa: BLE001 - collect per-request failure, do not abort the level
         return {
@@ -577,6 +584,7 @@ async def one_request(
     max_retries: int = 0,
     retry_backoff_ms: float = 100.0,
     retry_backoff_max_ms: float = 2000.0,
+    strict_stream: bool = False,
 ) -> dict[str, Any]:
     """Run one prompt, optionally following a multi-round tool-calling loop.
 
@@ -599,13 +607,15 @@ async def one_request(
     before any token was streamed and is retryable (HTTP 408/429/5xx or a
     transport error); retry waits use exponential backoff capped at
     ``retry_backoff_max_ms``. ``attempts`` counts HTTP sends and ``retries``
-    counts extra attempts across all rounds.
+    counts extra attempts across all rounds. ``strict_stream`` turns a stream
+    missing [DONE] or finish_reason into a ``truncated`` failure; otherwise the
+    request succeeds and ``stream_complete`` stays false for aggregation.
     """
     url = chat_completions_url(base_url)
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.11"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.12"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -620,6 +630,7 @@ async def one_request(
     backoff_max_ms = max(0.0, float(retry_backoff_max_ms or 0.0))
     attempts_total = 0
     retries_total = 0
+    all_streams_complete = True
     t0 = time.perf_counter()
     ttft_ms: float | None = None
     total_tokens = 0
@@ -665,6 +676,24 @@ async def one_request(
             retry_wait_ms = _retry_delay_ms(attempt_idx + 1, backoff_base_ms, backoff_max_ms)
             if retry_wait_ms > 0:
                 await asyncio.sleep(retry_wait_ms / 1000.0)
+        if strict_stream and not bool(res.get("stream_complete", True)):
+            prefix = f"round {round_idx}: " if round_idx > 1 else ""
+            return {
+                "ok": False,
+                "err": (
+                    f"{prefix}incomplete stream: done_seen={bool(res.get('done_seen', False))}, "
+                    f"finish_reason={res.get('finish_reason')}"
+                ),
+                "error_kind": "truncated",
+                "latency_ms": (time.perf_counter() - t0) * 1000.0,
+                "rounds": rounds,
+                "attempts": attempts_total,
+                "retries": retries_total,
+                "tool_wait_ms": round(tool_wait_ms, 1),
+                "stream_complete": False,
+            }
+        if not bool(res.get("stream_complete", True)):
+            all_streams_complete = False
         if res["usage_tokens"] is not None:
             total_tokens += int(res["usage_tokens"])
         else:
@@ -717,6 +746,7 @@ async def one_request(
                 "error_kind": "no_tokens",
                 "latency_ms": total * 1000.0, "rounds": rounds,
                 "attempts": attempts_total, "retries": retries_total,
+                "stream_complete": False,
                 "tool_wait_ms": round(tool_wait_ms, 1)}
     toks = total_tokens
     latency_ms = total * 1000.0
@@ -739,6 +769,7 @@ async def one_request(
         "attempts": attempts_total,
         "retries": retries_total,
         "finish_reason": finish_reason,
+        "stream_complete": all_streams_complete,
     }
 
 
@@ -1113,6 +1144,11 @@ def summarize_level(
     retry_vals = [max(0, int(r.get("retries", 0) or 0)) for r in results]
     retried_requests = sum(1 for v in retry_vals if v > 0)
     total_retries = sum(retry_vals)
+    truncated_requests = sum(
+        1 for r in results
+        if r.get("error_kind") == "truncated"
+        or (r.get("ok") and r.get("stream_complete") is False)
+    )
     ttft_limit = float(slo_ttft_ms) if slo_ttft_ms and slo_ttft_ms > 0 else None
     tpot_limit = float(slo_tpot_ms) if slo_tpot_ms and slo_tpot_ms > 0 else None
     slo_enabled = ttft_limit is not None or tpot_limit is not None
@@ -1143,6 +1179,8 @@ def summarize_level(
         "total_retries": total_retries,
         "retry_rate": round(retried_requests / n, 4) if n else 0.0,
         "avg_retries": round(total_retries / n, 2) if n else 0.0,
+        "truncated_requests": truncated_requests,
+        "truncated_rate": round(truncated_requests / n, 4) if n else 0.0,
         "wall_s": round(wall_s, 3),
         "ttft_p50_ms": round(percentile(ttfts, 50), 1),
         "ttft_p90_ms": round(percentile(ttfts, 90), 1),
@@ -1371,6 +1409,7 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
                     max_retries=getattr(args, "max_retries", 0),
                     retry_backoff_ms=getattr(args, "retry_backoff_ms", 100.0),
                     retry_backoff_max_ms=getattr(args, "retry_backoff_max_ms", 2000.0),
+                    strict_stream=bool(getattr(args, "strict_stream", False)),
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -1442,6 +1481,7 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
                     max_retries=getattr(args, "max_retries", 0),
                     retry_backoff_ms=getattr(args, "retry_backoff_ms", 100.0),
                     retry_backoff_max_ms=getattr(args, "retry_backoff_max_ms", 2000.0),
+                    strict_stream=bool(getattr(args, "strict_stream", False)),
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -1534,6 +1574,7 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
                     max_retries=getattr(args, "max_retries", 0),
                     retry_backoff_ms=getattr(args, "retry_backoff_ms", 100.0),
                     retry_backoff_max_ms=getattr(args, "retry_backoff_max_ms", 2000.0),
+                    strict_stream=bool(getattr(args, "strict_stream", False)),
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -1682,6 +1723,7 @@ async def run(args: argparse.Namespace) -> int:
                     max_retries=getattr(args, "max_retries", 0),
                     retry_backoff_ms=getattr(args, "retry_backoff_ms", 100.0),
                     retry_backoff_max_ms=getattr(args, "retry_backoff_max_ms", 2000.0),
+                    strict_stream=bool(getattr(args, "strict_stream", False)),
                 )
 
     out: dict[str, Any] = {
@@ -1697,6 +1739,7 @@ async def run(args: argparse.Namespace) -> int:
         "max_retries": int(getattr(args, "max_retries", 0)),
         "retry_backoff_ms": float(getattr(args, "retry_backoff_ms", 100.0)),
         "retry_backoff_max_ms": float(getattr(args, "retry_backoff_max_ms", 2000.0)),
+        "strict_stream": bool(getattr(args, "strict_stream", False)),
         "tool_delay_ms": float(getattr(args, "tool_delay_ms", 0.0) or 0.0) or None,
         "tool_delay_jitter_ms": float(getattr(args, "tool_delay_jitter_ms", 0.0) or 0.0) or None,
         "tool_exec_mode": getattr(args, "tool_exec_mode", "parallel"),
@@ -1799,6 +1842,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="base exponential backoff in ms before the first retry (default 100)")
     ap.add_argument("--retry-backoff-max-ms", type=float, default=2000.0,
                     help="cap for exponential retry backoff in ms (default 2000)")
+    ap.add_argument("--strict-stream", action="store_true",
+                    help="treat streams missing [DONE] or finish_reason as truncated failures instead of successful responses")
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--cooldown", type=float, default=0.0)
     ap.add_argument("--prompt-mode", choices=("shared", "varied"), default="shared")

@@ -141,6 +141,11 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             for lv in r.get("levels", []))
         for r in runs
     )
+    has_truncated = any(
+        any(int(lv.get("truncated_requests", 0) or 0) > 0
+            for lv in r.get("levels", []))
+        for r in runs
+    )
     header = "| tag | model | prompt mode/style | peak output tok/s | tok/s/stream @peak | avg out tok @peak | peak at | TTFT p95 @peak | TPOT p50 @peak | error rate @peak |"
     divider = "|---|---|---|---|---|---|---|---|---|---|"
     if has_slo:
@@ -157,6 +162,9 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         divider += "---|"
     if has_retries:
         header += " retries @peak |"
+        divider += "---|"
+    if has_truncated:
+        header += " truncated @peak |"
         divider += "---|"
     lines.extend(["## 1. Run summary", "", header, divider])
     run_summaries = []
@@ -189,6 +197,7 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "max_retries": r.get("max_retries"),
             "retry_backoff_ms": r.get("retry_backoff_ms"),
             "retry_backoff_max_ms": r.get("retry_backoff_max_ms"),
+            "strict_stream": r.get("strict_stream"),
             "tool_delay_ms": r.get("tool_delay_ms"),
             "tool_delay_jitter_ms": r.get("tool_delay_jitter_ms"),
             "tool_exec_mode": r.get("tool_exec_mode"),
@@ -199,6 +208,16 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                 {"level": level_label(level_key(lv)), "error_kinds": lv.get("error_kinds")}
                 for lv in r.get("levels", [])
                 if lv.get("error_kinds")
+            ],
+            "truncated_breakdown": [
+                {
+                    "level": level_label(level_key(lv)),
+                    "truncated_requests": lv.get("truncated_requests", 0),
+                    "n": lv.get("n", 0),
+                    "truncated_rate": lv.get("truncated_rate", 0.0),
+                }
+                for lv in r.get("levels", [])
+                if int(lv.get("truncated_requests", 0) or 0) > 0
             ],
         }
         run_summaries.append(summary)
@@ -251,6 +270,9 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             retried_req = int(peak.get("retried_requests", 0) or 0)
             retry_total = int(peak.get("total_retries", 0) or 0)
             row += f" {retried_req} req / {retry_total} retry |"
+        if has_truncated:
+            trunc_rate = float(peak.get("truncated_rate", 0.0) or 0.0)
+            row += f" {trunc_rate * 100:.1f}% |"
         lines.append(row)
     lines.append("")
     notes: list[str] = []
@@ -261,6 +283,13 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             if ek:
                 detail = ", ".join(f"{name}={int(count)}" for name, count in sorted(ek.items()))
                 notes.append(f"- Failure kinds ({tag} {level_label(key)}): {detail}")
+            trunc = int(lv.get("truncated_requests", 0) or 0)
+            if trunc > 0:
+                total = int(lv.get("n", 0) or 0)
+                rate = float(lv.get("truncated_rate", 0.0) or 0.0)
+                notes.append(
+                    f"- Truncated streams ({tag} {level_label(key)}): {trunc}/{total} ({rate * 100:.1f}%)"
+                )
         max_retries = r.get("max_retries")
         if isinstance(max_retries, int) and max_retries > 0:
             base = r.get("retry_backoff_ms")
