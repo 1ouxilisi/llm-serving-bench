@@ -11,7 +11,8 @@
 #   PROMPT_STYLE=words|instruct  (real vLLM defaults to instruct; mock defaults to words)
 #   WARMUP=2  COOLDOWN=0  TAG_PREFIX=""  CONTINUE_ON_ERROR=0
 #   SLO_TTFT_MS=0  SLO_TPOT_MS=0  (0 disables SLO/goodput columns)
-#   PROMPT_FILE=examples/replay_sample.jsonl  (optional JSONL workload replay; records may carry tools/tool_choice; overrides synthetic prompts)
+#   PROMPT_FILE=examples/replay_sample.jsonl  (optional JSONL workload replay; records may carry tools/tool_choice/tool_results; overrides synthetic prompts)
+#   MAX_TOOL_ROUNDS=1  (>1 feeds canned tool_results back after tool_calls and continues up to N rounds per prompt)
 #   LOAD_MODE=closed|open  REQUEST_RATES="2,4,8"  DURATION=5  ARRIVAL_PROCESS=constant|poisson
 #   SOAK_SECONDS=0  (closed mode: if > 0, run each concurrency level for this many seconds instead of NUM_PROMPTS)
 #   BUCKET_SECONDS=0  (if > 0, emit per-bucket series + stability stats; works in closed and open modes)
@@ -43,6 +44,7 @@ REQUEST_RATES="${REQUEST_RATES:-2,4,8}"
 DURATION="${DURATION:-5}"
 ARRIVAL_PROCESS="${ARRIVAL_PROCESS:-constant}"
 PROMPT_FILE="${PROMPT_FILE:-}"
+MAX_TOOL_ROUNDS="${MAX_TOOL_ROUNDS:-1}"
 SOAK_SECONDS="${SOAK_SECONDS:-0}"
 BUCKET_SECONDS="${BUCKET_SECONDS:-0}"
 METRICS_URL="${METRICS_URL:-}"
@@ -157,6 +159,9 @@ for tp in $TPS; do
     )
     if [[ -n "$PROMPT_FILE" ]]; then
       bench_args+=(--prompt-file "$PROMPT_FILE")
+    fi
+    if [[ "$MAX_TOOL_ROUNDS" != "1" ]]; then
+      bench_args+=(--max-tool-rounds "$MAX_TOOL_ROUNDS")
     fi
     if [[ "$BUCKET_SECONDS" != "0" ]]; then
       bench_args+=(--bucket-seconds "$BUCKET_SECONDS")

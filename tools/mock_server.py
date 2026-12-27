@@ -28,7 +28,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-app = FastAPI(title="llm-serving-bench mock server", version="2.1")
+app = FastAPI(title="llm-serving-bench mock server", version="2.2")
 
 _METRICS: dict[str, int] = {
     "prompt_tokens": 0,
@@ -114,7 +114,10 @@ async def chat(req: Request):
     stream = bool(body.get("stream", False))
     created = int(time.time())
     tools = body.get("tools") if isinstance(body.get("tools"), list) else []
-    use_tools = bool(tools) and body.get("tool_choice") != "none"
+    # A request that already carries a role="tool" result is the follow-up round
+    # of a tool loop: answer with normal text instead of requesting another tool.
+    has_tool_result = any(isinstance(m, dict) and m.get("role") == "tool" for m in messages)
+    use_tools = bool(tools) and body.get("tool_choice") != "none" and not has_tool_result
     fn_name = _tool_name(tools) if use_tools else ""
     args_parts = _split_args(json.dumps({"query": "mock", "limit": n}, separators=(",", ":")), n) if use_tools else []
     global _IN_FLIGHT

@@ -69,6 +69,16 @@ jobs:
           PORT: "18004"
           RESULTS_DIR: results/mock-ci-tools
 
+      - name: Run multi-round tool-loop replay mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          PROMPT_FILE: examples/tool_loop_sample.jsonl
+          MAX_TOOL_ROUNDS: "3"
+          NUM_PROMPTS: "4"
+          PORT: "18005"
+          RESULTS_DIR: results/mock-ci-tool-loop
+
       - name: Run closed-loop soak mock smoke test
         run: bash run_all.sh
         env:

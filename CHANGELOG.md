@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.10.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 多轮工具调用回路：新增 `--max-tool-rounds N`（默认 1，等于 v0.9 单请求行为）。N>1 且本轮响应流式返回 `tool_calls` 时，客户端把分片合并为完整调用（`id` / `function.name` / `function.arguments`），追加 assistant `tool_calls` 消息和每个调用一条 `role="tool"` 消息（`tool_call_id` 对应，内容按工具名取记录级 `tool_results`，缺省 `{"ok":true}`），带原 `tools`/`tool_choice` 继续下一轮，直到拿到非工具响应或用尽轮数。JSONL 记录新增可选 `tool_results`（对象：工具名 → 字符串，必须与 `tools` 同用，否则带行号报错），`prompt_file` 元数据新增 `tool_result_records`。顶层输出新增 `max_tool_rounds`；每个成功请求新增 `rounds`，`tool_calls` 改为所有轮次 tool call 总数。TTFT 取第一轮首个 token，`latency_ms` 为回路端到端，`tokens` 为各轮 tokens 之和，`tpot_ms` 按端到端均摊（含轮间往返）。schema 升至 `2.8`，旧结果保持兼容。
+- `bench.py` 档位汇总新增 `tool_loop_requests`（`rounds > 1` 的成功请求数）与 `avg_rounds`（成功请求平均 HTTP 轮数，旧结果缺 `rounds` 时按 1 计）；`tool_call_requests` / `tool_call_rate` / `avg_tool_calls` 按全部轮次累计。
+- `analyze.py`：存在多轮回路（`avg_rounds > 1`）时运行汇总表追加 `rounds @peak` 列（两位小数）；summary runs 保留 `max_tool_rounds`，`peak` 含 `avg_rounds`、`tool_loop_requests`。
+- `tools/mock_server.py`（v2.2）：请求消息里已含 `role="tool"` 时改为流式返回普通文本（`finish_reason="length"`），模拟消费工具结果后的最终回答，使 tool loop 可在 CPU 冒烟。
+- `examples/tool_loop_sample.jsonl`（2 条：单轮 + 多轮 messages，均带 `tools`、`tool_results`、`max_tokens` 覆盖）；`run_all.sh` 新增 `MAX_TOOL_ROUNDS`；Makefile 新增 `make mock-tool-loop`（PORT 18014）；CI 新增 tool-loop replay mock 冒烟步骤（PORT 18005）。
+- 测试增至 44 项（Linux 44 passed）：新增 `tool_results` 加载校验、`_merge_tool_call_delta` 分片拼接、档位 `avg_rounds`/`tool_loop_requests` 汇总、报告 `rounds @peak` 列，以及 tool-loop mock 端到端（`rounds=2`、`avg_rounds=2.0`、`tool_loop_requests=4`、`avg_tool_calls=1.0`、`avg_output_tokens=40.0`）。
+
 ## v0.9.0 — 2026-12-27
 
 ### Added
