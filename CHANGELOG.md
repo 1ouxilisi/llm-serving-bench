@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.0 — 2026-12-27
+
+### Added
+
+- `bench.py --slo-ttft-ms` / `--slo-tpot-ms`（0 关闭）：每个并发档新增 `slo_ok`、`slo_attainment`（达标请求 ÷ 全部请求，失败计入分母）与 `goodput_rps`（达标成功请求 ÷ 墙钟秒数）；原始 JSON schema 升至 `2.1`，旧结果仍可被 `analyze.py` 读取。
+- `gate.py`：基线 vs 候选原始 JSON 回归门禁，逐并发档检查 output tok/s 跌幅、TTFT p95 涨幅、TPOT p95 涨幅、候选错误率上限，以及可选的 SLO 达成率跌幅（`--max-slo-drop-points`）；支持 `--allow-missing`、Markdown/JSON 输出，退出码 `0` 通过、`2` 回归/覆盖失败、`1` 输入错误。
+- `analyze.py`：在检测到 SLO 字段时，运行汇总表增加 `SLO attain @peak`、`goodput rps @peak` 列，并生成第 5 节 `SLO attainment & goodput` 表。
+- `run_all.sh`：支持 `SLO_TTFT_MS` / `SLO_TPOT_MS` 透传给 `bench.py`，以及 `GATE_BASELINE` / `GATE_CANDIDATE` 在矩阵与报告生成后自动运行门禁；Makefile 新增 `make gate BASELINE=... CANDIDATE=...`。
+- GitHub Actions 在 mock 矩阵后新增 `gate.py` 冒烟步骤；测试增至 16 项（SLO/goodput、报告 SLO 表、gate 通过/回归/缺失并发档/CLI）。
+
 ## v0.2.1 — 2026-12-27
 
 ### Added

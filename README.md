@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/github/license/1ouxilisi/llm-serving-bench)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
-面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，并比较 **TP scaling × prefix caching × 并发曲线**。回答“多卡值不值、缓存省多少、并发拐点在哪”。
+面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，并比较 **TP scaling × prefix caching × 并发曲线**；支持 **SLO goodput** 与 **基线回归门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、这次改动有没有退化”。
 
-当前版本：**v0.2.1**（2026-12-27）。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照；真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+当前版本：**v0.3.0**（2026-12-27）。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照；v0.3.0 新增可选 SLO/goodput 统计、`gate.py` 回归门禁与 CI 冒烟验证。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
 
 ## 核心结论（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct）
 
@@ -31,6 +31,39 @@ MOCK=1 bash run_all.sh
 - `results/mock/mock_tp*.json` — 每个点的原始结果
 
 > mock 结果只验证压测链路（流式解析、usage、分位数、报告生成），**不是 GPU 性能**；报告会自动标注 “Mock data detected”。
+
+## 生产验收：SLO goodput 与回归门禁（v0.3.0）
+
+### 1) 带 SLO 的压测与 goodput
+
+给 `bench.py` 传入 `--slo-ttft-ms` 和/或 `--slo-tpot-ms`（0 表示不启用；同时满足才算达标）：
+
+```bash
+python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+  --concurrency 1,4,16,64 --num-prompts 32 --prompt-style instruct \
+  --slo-ttft-ms 150 --slo-tpot-ms 8 \
+  --tag baseline --out results/baseline.json
+```
+
+- `slo_attainment` = 达标请求数 ÷ 全部请求数（失败请求计入分母）
+- `goodput_rps` = 达标成功请求数 ÷ 压测墙钟秒数
+- 结果写入每个并发档的 JSON，`analyze.py` 会自动增加 `SLO attain @peak`、`goodput rps @peak` 列与可选的第 5 节 `SLO attainment & goodput` 表。
+
+### 2) 基线回归门禁 `gate.py`
+
+同一模型、同一 prompt/并发/输出配置下，用候选结果和基线逐并发档对比：
+
+```bash
+python gate.py --baseline results/baseline.json --candidate results/candidate.json \
+  --max-tps-drop-pct 10 --max-ttft-increase-pct 20 --max-tpot-increase-pct 20 \
+  --max-error-rate 0.01 --max-slo-drop-points 5 \
+  --out results/gate.md --json-out results/gate.json
+```
+
+- 检查项：output tok/s 跌幅、TTFT p95 涨幅、TPOT p95 涨幅、候选错误率上限；两边都有 SLO 数据时再检查 SLO 达成率跌幅（百分点）。
+- 任一共通并发档有指标超阈值，或某侧缺少另一侧存在的并发档，门禁失败（`--allow-missing` 可只对覆盖缺口放行）。
+- 退出码：`0` 通过，`2` 回归/覆盖失败，`1` 输入文件错误；可直接接入 CI 或上线前检查。
+- `run_all.sh` 也支持自动门禁：设置 `GATE_BASELINE=/path/baseline.json` 后，矩阵与报告结束后自动拿候选档 `tp1_cache_on.json` 跑门禁（可用 `GATE_CANDIDATE` 指定候选文件），退出码沿用 gate 语义。
 
 ## 本地 Windows + WSL 单卡（RTX 5060 Laptop 8GB 已跑通）
 
@@ -76,6 +109,8 @@ python analyze.py results\local_vllm_clean_cudagraph --out results\local_vllm_cl
   pwsh -File tools\run_local_matrix.ps1 -Cache both -QuietSeconds 15 -MaxMinutes 30 -UnloadOllama -IncludeOllama
   # varied prompt 对照（独立目录，避免与 shared 结果混合）
   pwsh -File tools\run_local_matrix.ps1 -Cache both -PromptMode varied -ResultsSubdir local_tp1_cache_varied -QuietSeconds 15 -MaxMinutes 90 -UnloadOllama
+  # 带 SLO 的本地矩阵（可选；0 表示关闭）
+  pwsh -File tools\run_local_matrix.ps1 -Cache both -SloTtftMs 150 -SloTpotMs 8
   ```
 
   运行条件：GPU 空闲且本机没有其他 AI 安全评测 runner 在跑；脚本只会在安静窗口启动，遇到其他任务恢复会停掉自己的 vLLM 并丢弃当次结果，不会抢卡或杀其他进程。占用检测同时覆盖 `run_*.py`、`injecagent_runner.py`、`eval_suite.py` 及其他会话 `.sessions/...` 下的评测脚本；空闲后会周期性尝试卸载驻留的 Ollama 模型再复测显存，避免被其他会话留下的显存占满而空等。若整个等待期都被占用，状态写为 `PARTIAL`/`NO_QUIET_WINDOW`。共享机器上建议加 `-QuietSeconds 120 -MaxMinutes 300` 等完整空窗；也可用 `-MaxNumSeqs`、`-Concurrency`、`-NumPrompts` 缩短单次测试。
@@ -162,8 +197,11 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `BIND_ADDR` | `127.0.0.1` | Docker 端口绑定地址（默认只绑本机） |
 | `READY_TIMEOUT` | `900` | 等 `/health` 的超时秒数 |
 | `CONTINUE_ON_ERROR` | `0` | 某档失败后是否继续跑完其他档 |
+| `SLO_TTFT_MS` / `SLO_TPOT_MS` | `0` / `0` | 可选 SLO 阈值（0 关闭）；透传给 `bench.py` 计算 goodput |
+| `GATE_BASELINE` | 空 | 设置后矩阵结束自动运行 `gate.py`，值为基线原始 JSON 路径 |
+| `GATE_CANDIDATE` | `${RESULTS_DIR}/${TAG_PREFIX}tp1_cache_on.json` | `GATE_BASELINE` 模式下要对比的候选原始 JSON |
 
-`bench.py` 额外参数：`--api-key`（或 `OPENAI_API_KEY`）、`--timeout`、`--seed`、`--warmup`、`--cooldown`、`--prompt-mode`、`--prompt-style`、`--out`。
+`bench.py` 额外参数：`--api-key`（或 `OPENAI_API_KEY`）、`--timeout`、`--seed`、`--warmup`、`--cooldown`、`--prompt-mode`、`--prompt-style`、`--slo-ttft-ms`、`--slo-tpot-ms`、`--out`。
 
 ## 文件
 
@@ -174,20 +212,21 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `Makefile` | 快捷命令：`make test` / `make mock` / `make dry-run` |
 | `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + mock 全矩阵 |
 | `serve.sh` | Docker 起 vLLM；支持 TP / cache / GPUs / 启动参数 / `--dry-run`，等待 `/health` 并打印日志诊断 |
-| `bench.py` | 异步流式压测；TTFT p50/p90/p95/p99、TPOT、吞吐、rps、错误率、原子写 JSON |
+| `bench.py` | 异步流式压测；TTFT p50/p90/p95/p99、TPOT、吞吐、rps、错误率、可选 SLO/goodput、原子写 JSON |
 | `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；按 tag 去重保留最新 |
-| `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；自动清理容器/子进程，结束后生成报告 |
+| `gate.py` | 基线 vs 候选回归门禁：吞吐跌幅、TTFT/TPOT p95 涨幅、错误率与 SLO 达成率阈值，输出 Markdown/JSON 并以退出码判定 |
+| `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；自动清理容器/子进程，结束后生成报告；可选自动回归门禁 |
 | `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`） |
 | `tools/wait_gpu_and_bench.ps1` | 等待本机安全回归结束 + GPU 空闲，卸载 Ollama，自动跑独占 vLLM 压测并写报告（需连续 5 分钟无 runner） |
 | `tools/gap_bench.ps1` | 短空隙守候：等 15s 无 runner 即起 eager vLLM；runner 回来立即中止自己的 vLLM，不杀其他任务 |
 | `tools/run_vllm_cudagraph.ps1` | 干净窗口一次性跑默认 CUDA Graph vLLM 压测并生成报告 |
-| `tools/run_local_matrix.ps1` | 本地单卡可复用矩阵：等待安静窗口，跑 instruct prompt 的 cache on/off（`tp1_cache_on`/`tp1_cache_off`），支持 `-PromptMode shared|varied`、可加 `-IncludeOllama`；被抢占自动放弃本次数据 |
-| `tests/test_bench.py` | 11 项测试：分位数、prompt 两种风格、汇总、报告、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、mock 端到端 |
+| `tools/run_local_matrix.ps1` | 本地单卡可复用矩阵：等待安静窗口，跑 instruct prompt 的 cache on/off（`tp1_cache_on`/`tp1_cache_off`），支持 `-PromptMode shared|varied`、`-SloTtftMs`/`-SloTpotMs`、可加 `-IncludeOllama`；被抢占自动放弃本次数据 |
+| `tests/test_bench.py` | 16 项测试：分位数、prompt 两种风格、SLO/goodput、报告与 SLO 表、gate 通过/回归/缺失并发档、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、mock 端到端 |
 
 ## 验证
 
 ```bash
-python3 -m pytest -q tests    # Linux/WSL: 11 passed；Windows: 8 passed, 3 skipped（POSIX bash 相关）
+python3 -m pytest -q tests    # Linux/WSL: 16 passed；Windows: 13 passed, 3 skipped（POSIX bash 相关）
 MOCK=1 bash run_all.sh        # 4 个 mock 点，0 失败，生成 results/mock/report.md
 python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Makefile 快捷跑
 ```
@@ -196,6 +235,8 @@ python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Ma
 
 - 云主机无 GPU/Docker/NVIDIA toolkit，只用于 mock 干跑和代码测试；真实性能数据必须在本地 GPU 或其他 GPU 机器上跑，mock 数据不要和真实结果混在同一张表比较。
 - vLLM 0.34 的 cache-off 参数是 `--disable-prefix-caching`（旧版/部分镜像可能是 `--no-enable-prefix-caching`）；`serve.sh` 已改为新参数，并保留 `CACHE_OFF_FLAG=...` 覆盖。
-- 默认 `prompt_style=words` 的旧结果里，Qwen2.5-0.5B-Instruct 平均只输出约 13 个 token（Ollama 约 31 个）；`instruct` 模式下 vLLM 输出满 64 token，但 Ollama 仍平均约 23 token。跨引擎请用 `tok/s/stream @peak`（聚合吞吐 ÷ 并发）以及 TTFT/TPOT，不能直接比较聚合 `output tok/s`；同一引擎内的并发趋势仍可直接看。
+- 默认 `prompt_style=words` 的旧结果里，Qwen2.5-0.5B-Instruct 平均只输出约 13 个 token（Ollama 约 31 个）；`instruct` 模式下 vLLM 输出满 64 token，但 Ollama 仍平均约 23 token。跨引擎请用 `tok/s/stream @peak`（聚合吞吐 ÷ 并发）以及 TTFT/TPOT，不能直接比较聚合 `output tok/s`；同一引擎内的并发趋势仍可比较。
 - `bench.py` 只覆盖 OpenAI 兼容的 `/v1/chat/completions` 流式接口，不含 embeddings / rerank / 多轮 agent 场景。
 - prefix caching 比较使用 `shared` prompt 验证收益；`varied` 对照用于证明无共享前缀时收益消失；真实缓存命中还取决于服务端缓存策略和请求顺序。
+- `gate.py` 只接受 `bench.py` 原始 JSON（不是 `summary.json`），并且只比较两边共有的并发档；做门禁时基线/候选必须保持相同模型、prompt 参数与并发档配置，否则差异不可归因。
+- SLO 阈值因业务而异：`--slo-ttft-ms`/`--slo-tpot-ms` 默认关闭（0），未启用时报告不显示 SLO 列；`slo_attainment` 的分母包含失败请求。
