@@ -11,6 +11,9 @@ Compares a candidate run against a baseline at each common load level
   * optional soak stability checks when levels carry --bucket-seconds data:
     throughput drift, TTFT p95 drift, throughput CV, max bucket error rate,
     and optional minimum bucket SLO attainment
+  * optional server-side health checks when thresholds are given and the
+    candidate carries vLLM Prometheus server_metrics (--metrics-url):
+    minimum prefix cache hit rate, maximum KV cache usage, maximum preemptions
 
 Exit codes:
   0 = pass
@@ -42,6 +45,10 @@ METRIC_LABELS = {
     "output_tps_cv_pct": "stability throughput CV",
     "stability_max_error_rate": "stability max bucket error rate",
     "stability_slo_attainment_min": "stability min SLO attainment",
+    "server_prefix_cache_hit_rate": "server prefix cache hit rate",
+    "server_kv_cache_usage_max": "server KV cache usage max",
+    "server_preemptions": "server preemptions",
+    "server_metrics": "server metrics",
 }
 
 
@@ -153,6 +160,9 @@ def evaluate_gate(
     max_output_tps_cv_pct: float | None = None,
     max_stability_error_rate: float = 0.01,
     min_stability_slo_attainment: float | None = None,
+    min_prefix_cache_hit_rate: float | None = None,
+    max_kv_cache_usage: float | None = None,
+    max_preemptions: float | None = None,
     allow_missing: bool = False,
     baseline_path: str = "",
     candidate_path: str = "",
@@ -358,6 +368,88 @@ def evaluate_gate(
                     threshold=min_stability_slo_attainment,
                 ))
 
+        # Server-side health (optional, when thresholds are given and the
+        # candidate has vLLM Prometheus server_metrics from --metrics-url).
+        if (
+            min_prefix_cache_hit_rate is not None
+            or max_kv_cache_usage is not None
+            or max_preemptions is not None
+        ):
+            b_sm = b.get("server_metrics") if isinstance(b.get("server_metrics"), dict) else {}
+            k_sm = k.get("server_metrics") if isinstance(k.get("server_metrics"), dict) else {}
+            b_enabled = bool(b_sm.get("enabled"))
+            if not k_sm.get("enabled"):
+                checks.append(_check(
+                    "server_metrics", None, None, passed=False,
+                    detail="candidate has no server_metrics (run bench.py with --metrics-url)",
+                ))
+            else:
+                if min_prefix_cache_hit_rate is not None:
+                    b_rate = b_sm.get("prefix_cache_hit_rate") if b_enabled else None
+                    k_rate = k_sm.get("prefix_cache_hit_rate")
+                    if isinstance(k_rate, (int, float)):
+                        rate_pass = float(k_rate) >= float(min_prefix_cache_hit_rate)
+                        rate_detail = (
+                            f"{float(k_rate) * 100:.1f}% < allowed {min_prefix_cache_hit_rate * 100:.1f}%"
+                            if not rate_pass
+                            else f"{float(k_rate) * 100:.1f}% >= allowed {min_prefix_cache_hit_rate * 100:.1f}%"
+                        )
+                        checks.append(_check(
+                            "server_prefix_cache_hit_rate", b_rate, float(k_rate), passed=rate_pass,
+                            detail=rate_detail,
+                            delta_pp=(float(k_rate) - float(b_rate)) * 100.0 if isinstance(b_rate, (int, float)) else None,
+                            threshold=min_prefix_cache_hit_rate,
+                        ))
+                    else:
+                        checks.append(_check(
+                            "server_prefix_cache_hit_rate", b_rate, None, passed=False,
+                            detail="candidate prefix_cache_hit_rate is null (no prefix cache counters in scrape)",
+                            threshold=min_prefix_cache_hit_rate,
+                        ))
+                if max_kv_cache_usage is not None:
+                    b_kv = ((b_sm.get("gauges") or {}).get("kv_cache_usage_perc") or {}).get("max") if b_enabled else None
+                    k_kv = ((k_sm.get("gauges") or {}).get("kv_cache_usage_perc") or {}).get("max")
+                    if isinstance(k_kv, (int, float)):
+                        kv_pass = float(k_kv) <= float(max_kv_cache_usage)
+                        kv_detail = (
+                            f"{float(k_kv) * 100:.1f}% > allowed {max_kv_cache_usage * 100:.1f}%"
+                            if not kv_pass
+                            else f"{float(k_kv) * 100:.1f}% <= allowed {max_kv_cache_usage * 100:.1f}%"
+                        )
+                        checks.append(_check(
+                            "server_kv_cache_usage_max", b_kv, float(k_kv), passed=kv_pass,
+                            detail=kv_detail,
+                            delta_pp=(float(k_kv) - float(b_kv)) * 100.0 if isinstance(b_kv, (int, float)) else None,
+                            threshold=max_kv_cache_usage,
+                        ))
+                    else:
+                        checks.append(_check(
+                            "server_kv_cache_usage_max", b_kv, None, passed=False,
+                            detail="candidate kv_cache_usage_perc gauge is missing from server_metrics",
+                            threshold=max_kv_cache_usage,
+                        ))
+                if max_preemptions is not None:
+                    b_pre = (b_sm.get("counters") or {}).get("preemptions") if b_enabled else None
+                    k_pre = (k_sm.get("counters") or {}).get("preemptions")
+                    if isinstance(k_pre, (int, float)):
+                        pre_pass = float(k_pre) <= float(max_preemptions)
+                        pre_detail = (
+                            f"{float(k_pre):.0f} > allowed {max_preemptions:.0f}"
+                            if not pre_pass
+                            else f"{float(k_pre):.0f} <= allowed {max_preemptions:.0f}"
+                        )
+                        checks.append(_check(
+                            "server_preemptions", b_pre, float(k_pre), passed=pre_pass,
+                            detail=pre_detail,
+                            threshold=max_preemptions,
+                        ))
+                    else:
+                        checks.append(_check(
+                            "server_preemptions", b_pre, None, passed=False,
+                            detail="candidate preemptions counter missing (no preemption metric in scrape)",
+                            threshold=max_preemptions,
+                        ))
+
         level_pass = all(ch["passed"] for ch in checks)
         levels.append({**key_fields(c), "passed": level_pass, "checks": checks})
         for ch in checks:
@@ -399,10 +491,13 @@ def evaluate_gate(
         "max_output_tps_cv_pct": max_output_tps_cv_pct,
         "max_stability_error_rate": max_stability_error_rate,
         "min_stability_slo_attainment": min_stability_slo_attainment,
+        "min_prefix_cache_hit_rate": min_prefix_cache_hit_rate,
+        "max_kv_cache_usage": max_kv_cache_usage,
+        "max_preemptions": max_preemptions,
         "allow_missing": allow_missing,
     }
     return {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "baseline": {
             "path": baseline_path,
             "tag": base_run.get("tag"),
@@ -431,6 +526,10 @@ def _fmt_value(metric: str, value: Any) -> str:
         return "n/a"
     if metric in ("error_rate", "slo_attainment", "stability_max_error_rate", "stability_slo_attainment_min"):
         return f"{value * 100:.2f}%"
+    if metric in ("server_prefix_cache_hit_rate", "server_kv_cache_usage_max"):
+        return f"{value * 100:.1f}%"
+    if metric == "server_preemptions":
+        return f"{value:.0f}"
     if metric in ("output_tps_drift_pct", "ttft_p95_drift_pct", "output_tps_cv_pct"):
         return f"{value:+.1f}%"
     if metric == "output_tps":
@@ -442,6 +541,7 @@ def _fmt_delta(metric: str, ch: dict[str, Any]) -> str:
     if metric in (
         "error_rate", "slo_attainment", "output_tps_drift_pct", "ttft_p95_drift_pct",
         "output_tps_cv_pct", "stability_max_error_rate", "stability_slo_attainment_min",
+        "server_prefix_cache_hit_rate", "server_kv_cache_usage_max",
     ):
         d = ch.get("delta_pp")
         if d is None:
@@ -474,6 +574,12 @@ def _fmt_threshold(metric: str, threshold: Any) -> str:
         return f"{threshold * 100:.2f}% max"
     if metric == "stability_slo_attainment_min":
         return f">= {threshold * 100:.1f}%"
+    if metric == "server_prefix_cache_hit_rate":
+        return f">= {threshold * 100:.1f}%"
+    if metric == "server_kv_cache_usage_max":
+        return f"<= {threshold * 100:.1f}%"
+    if metric == "server_preemptions":
+        return f"<= {threshold:.0f}"
     return str(threshold)
 
 
@@ -507,6 +613,12 @@ def render_markdown(result: dict[str, Any]) -> str:
         lines[-1] += f"; stability max bucket error rate <= {th['max_stability_error_rate'] * 100:.2f}%"
     if th.get("min_stability_slo_attainment") is not None:
         lines[-1] += f"; stability min SLO attainment >= {th['min_stability_slo_attainment'] * 100:.1f}%"
+    if th.get("min_prefix_cache_hit_rate") is not None:
+        lines[-1] += f"; server prefix cache hit rate >= {th['min_prefix_cache_hit_rate'] * 100:.1f}%"
+    if th.get("max_kv_cache_usage") is not None:
+        lines[-1] += f"; server KV cache usage max <= {th['max_kv_cache_usage'] * 100:.1f}%"
+    if th.get("max_preemptions") is not None:
+        lines[-1] += f"; server preemptions <= {th['max_preemptions']:.0f}"
     lines.append("")
 
     if result["levels"]:
@@ -559,6 +671,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="stability: max error rate in any bucket (default 0.01)")
     ap.add_argument("--min-stability-slo-attainment", type=float, default=None,
                     help="stability: optional minimum per-bucket SLO attainment (0-1)")
+    ap.add_argument("--min-prefix-cache-hit-rate", type=float, default=None,
+                    help="server: optional minimum prefix cache hit rate in the candidate (0-1)")
+    ap.add_argument("--max-kv-cache-usage", type=float, default=None,
+                    help="server: optional maximum peak KV cache usage in the candidate (0-1)")
+    ap.add_argument("--max-preemptions", type=float, default=None,
+                    help="server: optional maximum preemption count delta in the candidate")
     ap.add_argument("--allow-missing", action="store_true",
                     help="do not fail when one side lacks a concurrency level present in the other")
     ap.add_argument("--out", default="", help="write Markdown gate report to this file")
@@ -585,6 +703,9 @@ def main(argv: list[str] | None = None) -> int:
         max_output_tps_cv_pct=args.max_output_tps_cv_pct,
         max_stability_error_rate=args.max_stability_error_rate,
         min_stability_slo_attainment=args.min_stability_slo_attainment,
+        min_prefix_cache_hit_rate=args.min_prefix_cache_hit_rate,
+        max_kv_cache_usage=args.max_kv_cache_usage,
+        max_preemptions=args.max_preemptions,
         allow_missing=args.allow_missing,
         baseline_path=args.baseline,
         candidate_path=args.candidate,
