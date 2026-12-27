@@ -1,15 +1,26 @@
 # llm-serving-bench
 
-vLLM 多卡部署压测：**TP scaling × prefix caching × 并发曲线**。
-一个模型，TP=1/2/4 多套参数，产出 TTFT / TPOT / 吞吐 / 错误率，回答“多卡值不值、缓存省多少、并发拐点在哪”。
+[![CI](https://github.com/1ouxilisi/llm-serving-bench/actions/workflows/ci.yml/badge.svg)](https://github.com/1ouxilisi/llm-serving-bench/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/1ouxilisi/llm-serving-bench)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
-当前版本：**v2**（2026-12-25 升级）。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，并比较 **TP scaling × prefix caching × 并发曲线**。回答“多卡值不值、缓存省多少、并发拐点在哪”。
+
+当前版本：**v0.2.0**（2026-12-27）。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+
+## 核心结论（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct）
+
+- **CUDA Graph 不能省**：vLLM 默认 CUDA Graph 峰值 **254.9 output tok/s**，`--enforce-eager` 只有 **45.5 tok/s**（约 1/5），eager 只适合排障。
+- **Prefix caching 主要改善并发 TTFT**：267-token 共享前缀下，c=2 的 TTFT p95 从 **122.8 ms → 87.1 ms（-29.1%）**；峰值吞吐 571.0 vs 582.2 tok/s 的 -1.9% 属于短测试波动。
+- **跨引擎不要直接比聚合 tok/s**：同一 instruct prompt 下，vLLM 峰值 571.0 tok/s @c=4（单流 142.8 tok/s）、TTFT p95 78.6 ms；Ollama 峰值 274.2 tok/s @c=2（单流 137.1 tok/s）、TTFT p95 121.6 ms。但 Ollama 受 EOS 影响平均只输出 23 token，vLLM 输出满 64 token。
+- **适用场景**：推理服务部署验收、引擎/参数 A/B、上线前容量与并发规划、改配置后的回归对比。
+- **不适用场景**：安全攻击/压垮服务、模型回答质量评测、embeddings/rerank/多轮 Agent 负载。
 
 ## 快速验证（CPU，无需 GPU/Docker）
 
 ```bash
 python3 -m pip install -r requirements.txt
-MOCK=1 ./run_all.sh
+MOCK=1 bash run_all.sh
 ```
 
 会启动 `tools/mock_server.py`，跑 `TP {1,2} × cache {on,off} × 并发 {1,4}` 四个点，生成：
@@ -81,21 +92,21 @@ python analyze.py results\local_vllm_clean_cudagraph --out results\local_vllm_cl
 
 ```bash
 # 0) 多卡参数自检（不启动容器）
-./serve.sh --tp 4 --cache on --dry-run
+bash ./serve.sh --tp 4 --cache on --dry-run
 # 1) 全矩阵：TP {1,2,4} × cache {on,off} × 并发 {1,4,16,64}
-MODEL=Qwen/Qwen2.5-7B-Instruct TPS="1 2 4" ./run_all.sh
+MODEL=Qwen/Qwen2.5-7B-Instruct TPS="1 2 4" bash ./run_all.sh
 # 报告：results/gpu/report.md / results/gpu/summary.json
 ```
 
-- 本机只有一张 8GB RTX 5060 Laptop，**没有 TP=2/4 真实硬件条件**；`serve.sh --tp 4 --cache on --dry-run` 已验证会生成 `--tensor-parallel-size 4 --enable-prefix-caching` 的 vLLM 命令，但多卡真实数字必须在多卡机器上跑 `TPS="1 2 4" ./run_all.sh`，不要用 mock 结果代替。
+- 本机只有一张 8GB RTX 5060 Laptop，**没有 TP=2/4 真实硬件条件**；`serve.sh --tp 4 --cache on --dry-run` 已验证会生成 `--tensor-parallel-size 4 --enable-prefix-caching` 的 vLLM 命令，但多卡真实数字必须在多卡机器上跑 `TPS="1 2 4" bash ./run_all.sh`，不要用 mock 结果代替。
 
 单点手动跑：
 
 ```bash
 # 只看 docker 命令，不启动
-./serve.sh --tp 2 --cache on --port 8000 --dry-run
+bash ./serve.sh --tp 2 --cache on --port 8000 --dry-run
 
-./serve.sh --tp 2 --cache on --port 8000           # 起 vLLM，等 /health 就绪
+bash ./serve.sh --tp 2 --cache on --port 8000           # 起 vLLM，等 /health 就绪
 python3 bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
   --concurrency 1,4,16,64 --num-prompts 32 --input-tokens 512 --output-tokens 256 \
   --tag tp2_cache_on --out results/gpu/tp2_cache_on.json
@@ -147,6 +158,10 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 
 | 文件 | 作用 |
 |---|---|
+| `LICENSE` | MIT 许可证 |
+| `CHANGELOG.md` | 版本变更与实测摘要 |
+| `Makefile` | 快捷命令：`make test` / `make mock` / `make dry-run` |
+| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + mock 全矩阵 |
 | `serve.sh` | Docker 起 vLLM；支持 TP / cache / GPUs / 启动参数 / `--dry-run`，等待 `/health` 并打印日志诊断 |
 | `bench.py` | 异步流式压测；TTFT p50/p90/p95/p99、TPOT、吞吐、rps、错误率、原子写 JSON |
 | `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；按 tag 去重保留最新 |
@@ -162,7 +177,8 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 
 ```bash
 python3 -m pytest -q tests    # Linux/WSL: 11 passed；Windows: 8 passed, 3 skipped（POSIX bash 相关）
-MOCK=1 ./run_all.sh           # 4 个 mock 点，0 失败，生成 results/mock/report.md
+MOCK=1 bash run_all.sh        # 4 个 mock 点，0 失败，生成 results/mock/report.md
+python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Makefile 快捷跑
 ```
 
 ## 已知限制
