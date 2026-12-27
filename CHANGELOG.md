@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.12.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 工具延迟抖动：新增 `--tool-delay-jitter-ms`（默认 0，>=0 校验）；每个 tool call 的模拟延迟变为 `max(0, base + Uniform(-jitter, +jitter))`（base 仍按记录 `tool_delays` 优先，否则 `--tool-delay-ms`）。抖动由每请求独立 RNG 生成，种子 `seed * 1_000_003 + request_index * 7919 + 17`，同一 `--seed` 与请求序号复跑得到相同等待；warmup 仍不启用工具延迟/抖动。
+- `bench.py` 新增 `--tool-exec-mode parallel|sequential`（默认 `parallel`）：`parallel` 同一 assistant 消息内多个 tool call 取最大等待，`sequential` 取所有调用等待之和；多调用同时抖动时先逐调用采样抖动再取 max/sum。`_tool_round_wait_ms` 新增 `jitter_ms`/`rng`/`exec_mode` 参数并校验非法执行模式。顶层输出新增 `tool_delay_jitter_ms`（0 → null）与 `tool_exec_mode`；schema 升至 `2.10`，User-Agent 升至 `llm-serving-bench/2.10`。
+- `analyze.py`：summary 的 run 同步保留 `tool_delay_jitter_ms` 与 `tool_exec_mode`；`tool wait @peak` 列与模型/工具耗时统计口径不变。
+- `run_all.sh` 新增 `TOOL_DELAY_JITTER_MS` / `TOOL_EXEC_MODE` / `SEED`（`--seed` 透传）；Makefile 新增 `make mock-tool-jitter`（PORT 18016）；CI 新增 tool-delay jitter sequential mock 冒烟步骤（PORT 18007，`SEED=7`）。
+- 测试增至 49 项（Linux 49 passed）：新增串行求和、非法执行模式报错、抖动同种子确定性/区间/非负裁剪断言，报告 summary 元数据断言，以及 jitter+sequential mock 端到端（schema 2.10、按同一 RNG 公式核对 `avg_tool_wait_ms`，`make mock-tool-jitter` 实测 55.1 ms）。
+
 ## v0.11.0 — 2026-12-27
 
 ### Added
