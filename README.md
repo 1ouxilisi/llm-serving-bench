@@ -6,12 +6,13 @@
 
 面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，并比较 **TP scaling × prefix caching × 并发曲线**。回答“多卡值不值、缓存省多少、并发拐点在哪”。
 
-当前版本：**v0.2.0**（2026-12-27）。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+当前版本：**v0.2.1**（2026-12-27）。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照；真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
 
 ## 核心结论（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct）
 
 - **CUDA Graph 不能省**：vLLM 默认 CUDA Graph 峰值 **254.9 output tok/s**，`--enforce-eager` 只有 **45.5 tok/s**（约 1/5），eager 只适合排障。
 - **Prefix caching 主要改善并发 TTFT**：267-token 共享前缀下，c=2 的 TTFT p95 从 **122.8 ms → 87.1 ms（-29.1%）**；峰值吞吐 571.0 vs 582.2 tok/s 的 -1.9% 属于短测试波动。
+- **Prompt 不共享前缀时，缓存收益消失（varied 对照）**：每个请求使用不同 prompt 时，cache on vs off 的 TTFT p95 为 c=1 -0.5%、c=2 +36.2%、c=4 -2.7%，没有一致收益；峰值 output tok/s 442.5 vs 483.2（-8.4%，短测试与缓存查表开销波动）。这验证了缓存收益来自共享前缀，而不是开启缓存本身就能加速。结果：`results\local_tp1_cache_varied\`。
 - **跨引擎不要直接比聚合 tok/s**：同一 instruct prompt 下，vLLM 峰值 571.0 tok/s @c=4（单流 142.8 tok/s）、TTFT p95 78.6 ms；Ollama 峰值 274.2 tok/s @c=2（单流 137.1 tok/s）、TTFT p95 121.6 ms。但 Ollama 受 EOS 影响平均只输出 23 token，vLLM 输出满 64 token。
 - **适用场景**：推理服务部署验收、引擎/参数 A/B、上线前容量与并发规划、改配置后的回归对比。
 - **不适用场景**：安全攻击/压垮服务、模型回答质量评测、embeddings/rerank/多轮 Agent 负载。
@@ -73,6 +74,8 @@ python analyze.py results\local_vllm_clean_cudagraph --out results\local_vllm_cl
 
   ```powershell
   pwsh -File tools\run_local_matrix.ps1 -Cache both -QuietSeconds 15 -MaxMinutes 30 -UnloadOllama -IncludeOllama
+  # varied prompt 对照（独立目录，避免与 shared 结果混合）
+  pwsh -File tools\run_local_matrix.ps1 -Cache both -PromptMode varied -ResultsSubdir local_tp1_cache_varied -QuietSeconds 15 -MaxMinutes 90 -UnloadOllama
   ```
 
   运行条件：GPU 空闲且本机没有其他 AI 安全评测 runner 在跑；脚本只会在安静窗口启动，遇到其他任务恢复会停掉自己的 vLLM 并丢弃当次结果，不会抢卡或杀其他进程。占用检测同时覆盖 `run_*.py`、`injecagent_runner.py`、`eval_suite.py` 及其他会话 `.sessions/...` 下的评测脚本；空闲后会周期性尝试卸载驻留的 Ollama 模型再复测显存，避免被其他会话留下的显存占满而空等。若整个等待期都被占用，状态写为 `PARTIAL`/`NO_QUIET_WINDOW`。共享机器上建议加 `-QuietSeconds 120 -MaxMinutes 300` 等完整空窗；也可用 `-MaxNumSeqs`、`-Concurrency`、`-NumPrompts` 缩短单次测试。
@@ -86,6 +89,14 @@ python analyze.py results\local_vllm_clean_cudagraph --out results\local_vllm_cl
 
   - Prefix caching 的 TTFT p95：c=1 为 74.9→73.9 ms（-1.3%），c=2 为 122.8→87.1 ms（-29.1%），c=4 为 84.5→78.6 ms（-7.0%）。267-token 短前缀 + 0.5B 小模型下缓存主要改善并发时的 TTFT，峰值吞吐差异 -1.9% 属于短测试波动，不能据此说缓存降低吞吐。
   - instruct prompt 让 vLLM 稳定输出满 64 token（旧随机词串仅约 13）；Ollama 同一 prompt 仍因模型 EOS 平均只输出约 23 token。跨引擎比较请看 `tok/s/stream @peak`（峰值吞吐 ÷ 并发）以及 TTFT/TPOT，不要直接拿聚合 `output tok/s` 对比；报告已增加该列与各并发档缓存对照。
+- **varied prompt 对照（验证缓存收益只来自共享前缀）**：`results\local_tp1_cache_varied\report.md` / `summary.json`，独占 GPU，0% 错误，`--prompt-style instruct --prompt-mode varied`。
+
+  | tag | 峰值 output tok/s | c=1 TTFT p95 | c=2 TTFT p95 | c=4 TTFT p95 | 峰值 TPOT p50 |
+  |---|---:|---:|---:|---:|---:|
+  | `tp1_cache_on` | 442.5 @c=4 | 59.5 ms | 101.1 ms | 146.3 ms | 5.07 ms |
+  | `tp1_cache_off` | 483.2 @c=4 | 59.8 ms | 74.2 ms | 150.3 ms | 4.28 ms |
+
+  - cache on 相对 off 的 TTFT p95 变化：c=1 -0.5%、c=2 +36.2%、c=4 -2.7%；与 shared 场景 c=2 的 -29.1% 相比，没有一致收益。结论：**prefix caching 的 TTFT 收益只在多个请求共享前缀时成立**。
 - 本机 Docker 跑的 Engine 没有 NVIDIA runtime，Docker GPU 路线仍不可用；本地 GPU 压测统一走 WSL 原生 vLLM。
 
 ## 真实 GPU 全矩阵（≥4 卡 + Docker + NVIDIA container toolkit）
@@ -170,7 +181,7 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `tools/wait_gpu_and_bench.ps1` | 等待本机安全回归结束 + GPU 空闲，卸载 Ollama，自动跑独占 vLLM 压测并写报告（需连续 5 分钟无 runner） |
 | `tools/gap_bench.ps1` | 短空隙守候：等 15s 无 runner 即起 eager vLLM；runner 回来立即中止自己的 vLLM，不杀其他任务 |
 | `tools/run_vllm_cudagraph.ps1` | 干净窗口一次性跑默认 CUDA Graph vLLM 压测并生成报告 |
-| `tools/run_local_matrix.ps1` | 本地单卡可复用矩阵：等待安静窗口，跑 instruct prompt 的 cache on/off（`tp1_cache_on`/`tp1_cache_off`），可加 `-IncludeOllama`；被抢占自动放弃本次数据 |
+| `tools/run_local_matrix.ps1` | 本地单卡可复用矩阵：等待安静窗口，跑 instruct prompt 的 cache on/off（`tp1_cache_on`/`tp1_cache_off`），支持 `-PromptMode shared|varied`、可加 `-IncludeOllama`；被抢占自动放弃本次数据 |
 | `tests/test_bench.py` | 11 项测试：分位数、prompt 两种风格、汇总、报告、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、mock 端到端 |
 
 ## 验证
@@ -187,4 +198,4 @@ python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Ma
 - vLLM 0.34 的 cache-off 参数是 `--disable-prefix-caching`（旧版/部分镜像可能是 `--no-enable-prefix-caching`）；`serve.sh` 已改为新参数，并保留 `CACHE_OFF_FLAG=...` 覆盖。
 - 默认 `prompt_style=words` 的旧结果里，Qwen2.5-0.5B-Instruct 平均只输出约 13 个 token（Ollama 约 31 个）；`instruct` 模式下 vLLM 输出满 64 token，但 Ollama 仍平均约 23 token。跨引擎请用 `tok/s/stream @peak`（聚合吞吐 ÷ 并发）以及 TTFT/TPOT，不能直接比较聚合 `output tok/s`；同一引擎内的并发趋势仍可直接看。
 - `bench.py` 只覆盖 OpenAI 兼容的 `/v1/chat/completions` 流式接口，不含 embeddings / rerank / 多轮 agent 场景。
-- prefix caching 比较使用 `shared` prompt，真实缓存命中还取决于服务端缓存策略和请求顺序。
+- prefix caching 比较使用 `shared` prompt 验证收益；`varied` 对照用于证明无共享前缀时收益消失；真实缓存命中还取决于服务端缓存策略和请求顺序。

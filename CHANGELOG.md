@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.1 — 2026-12-27
+
+### Added
+
+- `tools/run_local_matrix.ps1` 支持 `-PromptMode shared|varied` 和可选 Ollama 对照的 varied tag；GPU 启动阶段若检测到 Ollama 模型被其他会话重新加载，会立即中止自己的 vLLM 并重试。
+- varied prompt cache 对照结果（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct，0% 错误，`results/local_tp1_cache_varied/`）：
+  - cache on: 442.5 output tok/s @c=4，TTFT p95 59.5 / 101.1 / 146.3 ms（c=1/2/4），TPOT p50 4.10 / 4.22 / 5.07 ms。
+  - cache off: 483.2 output tok/s @c=4，TTFT p95 59.8 / 74.2 / 150.3 ms，TPOT p50 4.23 / 4.03 / 4.28 ms。
+  - cache on 相对 off 的 TTFT p95 变化：c=1 -0.5%、c=2 +36.2%、c=4 -2.7%；无一致收益，验证 prefix caching 收益只来自 shared prefix。
+- `results/local_tp1_cache_varied/report.md` 与 `summary.json`。
+
 ## v0.2.0 — 2026-12-27
 
 ### Added
