@@ -135,6 +135,7 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
     has_slo = any(peak_level(r).get("slo_attainment") is not None for r in runs)
     has_tool_calls = any(int(peak_level(r).get("tool_call_requests", 0) or 0) > 0 for r in runs)
     has_tool_loop = any(float(peak_level(r).get("avg_rounds", 1) or 1) > 1 for r in runs)
+    has_tool_wait = any(float(peak_level(r).get("avg_tool_wait_ms", 0) or 0) > 0 for r in runs)
     header = "| tag | model | prompt mode/style | peak output tok/s | tok/s/stream @peak | avg out tok @peak | peak at | TTFT p95 @peak | TPOT p50 @peak | error rate @peak |"
     divider = "|---|---|---|---|---|---|---|---|---|---|"
     if has_slo:
@@ -145,6 +146,9 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         divider += "---|"
     if has_tool_loop:
         header += " rounds @peak |"
+        divider += "---|"
+    if has_tool_wait:
+        header += " tool wait @peak |"
         divider += "---|"
     lines.extend(["## 1. Run summary", "", header, divider])
     run_summaries = []
@@ -174,6 +178,7 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "metrics_url": r.get("metrics_url"),
             "metrics_interval": r.get("metrics_interval"),
             "max_tool_rounds": r.get("max_tool_rounds"),
+            "tool_delay_ms": r.get("tool_delay_ms"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
             "peak": peak,
@@ -220,6 +225,10 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             rounds_val = peak.get("avg_rounds")
             rounds_txt = f"{float(rounds_val):.2f}" if isinstance(rounds_val, (int, float)) else "n/a"
             row += f" {rounds_txt} |"
+        if has_tool_wait:
+            wait_val = peak.get("avg_tool_wait_ms")
+            wait_txt = f"{float(wait_val):.1f} ms" if isinstance(wait_val, (int, float)) else "n/a"
+            row += f" {wait_txt} |"
         lines.append(row)
     lines.append("")
 
