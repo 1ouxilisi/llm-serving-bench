@@ -2,8 +2,8 @@
 # run_all.sh -- run the TP x prefix-cache matrix, benchmark each point, and build a report.
 #
 # Modes:
-#   MOCK=1 ./run_all.sh              CPU-only dry run against tools/mock_server.py (no GPU needed)
-#   MODEL=Qwen/Qwen2.5-7B-Instruct ./run_all.sh   real vLLM run (Docker + NVIDIA container toolkit)
+#   MOCK=1 bash run_all.sh              CPU-only dry run against tools/mock_server.py (no GPU needed)
+#   MODEL=Qwen/Qwen2.5-7B-Instruct bash run_all.sh   real vLLM run (Docker + NVIDIA container toolkit)
 #
 # Common env overrides:
 #   TPS="1 2 4"  CONCURRENCY="1,4,16,64"  NUM_PROMPTS=32  INPUT_TOKENS=512  OUTPUT_TOKENS=256
@@ -97,7 +97,7 @@ if [[ "$MODE" == "mock" ]]; then
   echo "mock server ready (pid ${MOCK_PID}); mock data validates the harness, NOT GPU performance"
 else
   if ! command -v docker >/dev/null 2>&1; then
-    echo "docker not found; use MOCK=1 ./run_all.sh for a CPU-only dry run" >&2
+    echo "docker not found; use MOCK=1 bash run_all.sh for a CPU-only dry run" >&2
     exit 1
   fi
 fi
@@ -120,7 +120,7 @@ for tp in $TPS; do
     if [[ "$MODE" == "vllm" ]]; then
       name="vllm-tp${tp}-${cache}-${PORT}"
       CURRENT_CONTAINER="$name"
-      GPUS="$(gpus_for "$tp")" ./serve.sh --tp "$tp" --cache "$cache" --port "$PORT" --model "$MODEL" --name "$name"
+      GPUS="$(gpus_for "$tp")" bash ./serve.sh --tp "$tp" --cache "$cache" --port "$PORT" --model "$MODEL" --name "$name"
     fi
 
     set +e
