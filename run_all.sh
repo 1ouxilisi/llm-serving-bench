@@ -11,6 +11,7 @@
 #   PROMPT_STYLE=words|instruct  (real vLLM defaults to instruct; mock defaults to words)
 #   WARMUP=2  COOLDOWN=0  TAG_PREFIX=""  CONTINUE_ON_ERROR=0
 #   SLO_TTFT_MS=0  SLO_TPOT_MS=0  (0 disables SLO/goodput columns)
+#   PROMPT_FILE=examples/replay_sample.jsonl  (optional JSONL workload replay; overrides synthetic prompts)
 #   LOAD_MODE=closed|open  REQUEST_RATES="2,4,8"  DURATION=5  ARRIVAL_PROCESS=constant|poisson
 #   GATE_BASELINE=/path/base.json  GATE_CANDIDATE=/path/cand.json (optional regression gate)
 set -euo pipefail
@@ -38,6 +39,7 @@ LOAD_MODE="${LOAD_MODE:-closed}"
 REQUEST_RATES="${REQUEST_RATES:-2,4,8}"
 DURATION="${DURATION:-5}"
 ARRIVAL_PROCESS="${ARRIVAL_PROCESS:-constant}"
+PROMPT_FILE="${PROMPT_FILE:-}"
 GATE_BASELINE="${GATE_BASELINE:-}"
 GATE_CANDIDATE="${GATE_CANDIDATE:-}"
 
@@ -146,6 +148,9 @@ for tp in $TPS; do
       --prompt-style "$PROMPT_STYLE" --slo-ttft-ms "$SLO_TTFT_MS" --slo-tpot-ms "$SLO_TPOT_MS"
       --tag "$tag" --out "$out"
     )
+    if [[ -n "$PROMPT_FILE" ]]; then
+      bench_args+=(--prompt-file "$PROMPT_FILE")
+    fi
     if [[ "$LOAD_MODE" == "open" ]]; then
       bench_args+=(--load-mode open --request-rate "$REQUEST_RATES" --duration "$DURATION" --arrival-process "$ARRIVAL_PROCESS")
     else

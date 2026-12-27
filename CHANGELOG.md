@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.0 — 2026-12-27
+
+### Added
+
+- `bench.py --prompt-file PATH`：JSONL 自定义流量回放，每行支持 `prompt`（单轮字符串）或 `messages`（OpenAI 多轮对话数组），可选 `max_tokens` 按记录覆盖 `--output-tokens`、可选 `id` 追溯；请求按记录顺序循环，闭环与开环共用同一选取逻辑。
+- 启动时严格校验 JSONL（带行号报错），输出 `prompt_mode="dataset"` 与 `prompt_file` 元数据（`name`、`sha256`、`records`、`multi_turn_records`、`max_tokens_overrides`）；schema 升至 `2.3`，旧结果保持兼容。
+- `analyze.py`：运行汇总表对数据集回放显示 `dataset(N rec, M multi-turn)`，summary runs 保留 `prompt_file`。
+- `examples/replay_sample.jsonl`（2 条单轮 + 2 条多轮、含 `max_tokens` 覆盖）；`run_all.sh` 支持 `PROMPT_FILE`；Makefile 新增 `make mock-replay`；CI 新增 dataset replay mock 冒烟步骤。
+- 测试增至 25 项（Linux 25 passed；Windows 22 passed, 3 skipped）：新增 JSONL 加载与循环选取、数据集报告元数据、replay mock 端到端（含按记录 `max_tokens` 覆盖验证）。
+
 ## v0.4.0 — 2026-12-27
 
 ### Added

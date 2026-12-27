@@ -1,0 +1,4 @@
+{"id": "single-1", "prompt": "Explain why p95 tail latency matters more than average latency for LLM serving."}
+{"id": "single-2", "prompt": "Compare prefix caching and continuous batching for inference throughput.", "max_tokens": 24}
+{"id": "multi-1", "messages": [{"role": "system", "content": "You are a concise inference performance engineer."}, {"role": "user", "content": "Our TTFT p95 doubled after enabling a new scheduler. What should we check first?"}, {"role": "assistant", "content": "Check queueing delay, batch size growth, and preemption."}, {"role": "user", "content": "Give a short prioritized checklist."}]}
+{"id": "multi-2", "messages": [{"role": "user", "content": "What is goodput?"}, {"role": "assistant", "content": "Goodput counts only requests that meet the latency SLO per second."}, {"role": "user", "content": "How does it differ from raw throughput?"}], "max_tokens": 32}

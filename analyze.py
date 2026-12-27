@@ -150,6 +150,7 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "mock_tag": bool(info.get("mock")),
             "prompt_mode": r.get("prompt_mode", "shared"),
             "prompt_style": r.get("prompt_style", "words"),
+            "prompt_file": r.get("prompt_file"),
             "load_mode": r.get("load_mode", "closed"),
             "request_rates": r.get("request_rates"),
             "duration_s": r.get("duration_s"),
@@ -174,8 +175,15 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             denom = float(peak.get("peak_in_flight") or 0)
             peak_at = f"{peak_key[1]:g} rps"
         per_stream = round(float(peak.get("output_tps", 0) or 0) / denom, 1) if denom else 0.0
+        if r.get("prompt_mode") == "dataset":
+            pf = r.get("prompt_file") or {}
+            records = pf.get("records", "?")
+            multi = pf.get("multi_turn_records", 0)
+            prompt_desc = f"dataset({records} rec, {multi} multi-turn)"
+        else:
+            prompt_desc = f"{r.get('prompt_mode', 'shared')}/{r.get('prompt_style', 'words')}"
         row = (
-            f"| {tag} | {r.get('model', '-')} | {r.get('prompt_mode', 'shared')}/{r.get('prompt_style', 'words')} | "
+            f"| {tag} | {r.get('model', '-')} | {prompt_desc} | "
             f"{peak.get('output_tps', 0)} | {per_stream} | {peak.get('avg_output_tokens', '-')} | {peak_at} | "
             f"{peak.get('ttft_p95_ms', 0)} ms | {peak.get('tpot_p50_ms', 0)} ms | {err_txt} |"
         )
