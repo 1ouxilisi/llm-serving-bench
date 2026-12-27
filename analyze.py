@@ -12,6 +12,7 @@ Tables:
   4. Load curves       : closed-loop concurrency and open-loop request-rate curves
   5. SLO attainment    : optional, when bench.py ran with --slo-ttft-ms/--slo-tpot-ms
   6. Time-series       : optional, when bench.py ran with --bucket-seconds
+  7. Server metrics    : optional, when bench.py ran with --metrics-url
 """
 from __future__ import annotations
 
@@ -161,6 +162,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "num_prompts": r.get("num_prompts"),
             "soak_seconds": r.get("soak_seconds"),
             "bucket_seconds": r.get("bucket_seconds"),
+            "metrics_url": r.get("metrics_url"),
+            "metrics_interval": r.get("metrics_interval"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
             "peak": peak,
@@ -445,6 +448,59 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                 )
             lines.append("")
 
+    # 7. Server metrics (optional, when --metrics-url was used)
+    server_entries: list[dict[str, Any]] = []
+    for r in runs:
+        for key, lv in sorted(level_map(r).items(), key=lambda kv: level_sort_key(kv[0])):
+            sm = lv.get("server_metrics")
+            if isinstance(sm, dict) and sm.get("enabled"):
+                server_entries.append({
+                    "tag": str(r.get("tag", "-")),
+                    "level": level_label(key),
+                    "server_metrics": sm,
+                })
+    if server_entries:
+        def _num(val: Any, fmt: str = "{:.1f}") -> str:
+            return fmt.format(val) if isinstance(val, (int, float)) else "n/a"
+
+        lines.extend([
+            "## 7. Server metrics (vLLM Prometheus)",
+            "",
+            "> Scraped from `--metrics-url` at level start, every `--metrics-interval` seconds, and level end. Counters are deltas over the level; cache hit = prefix_cache_hits / prefix_cache_queries; KV cache usage is the peak raw gauge (vLLM reports 0-1).",
+            "",
+            "| tag | level | samples | prompt tok/s | gen tok/s | req/s | cache hit | KV cache max | running max | waiting max | preemptions |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for entry in server_entries:
+            sm = entry["server_metrics"]
+            rates = sm.get("rates") or {}
+            gauges = sm.get("gauges") or {}
+            counters = sm.get("counters") or {}
+
+            def _gauge_max(name: str) -> Any:
+                return ((gauges.get(name) or {}).get("max"))
+
+            cache_rate = sm.get("prefix_cache_hit_rate")
+            cache_txt = f"{float(cache_rate) * 100:.1f}%" if isinstance(cache_rate, (int, float)) else "n/a"
+            kv_max = _gauge_max("kv_cache_usage_perc")
+            kv_txt = f"{float(kv_max) * 100:.1f}%" if isinstance(kv_max, (int, float)) else "n/a"
+            lines.append(
+                f"| {entry['tag']} | {entry['level']} | {sm.get('samples', 0)} | "
+                f"{_num(rates.get('prompt_tokens_per_s'))} | "
+                f"{_num(rates.get('generation_tokens_per_s'))} | "
+                f"{_num(rates.get('request_success_per_s'), '{:.2f}')} | "
+                f"{cache_txt} | {kv_txt} | "
+                f"{_num(_gauge_max('num_requests_running'))} | "
+                f"{_num(_gauge_max('num_requests_waiting'))} | "
+                f"{_num(counters.get('preemptions'), '{:.0f}')} |"
+            )
+        lines.append("")
+        for entry in server_entries:
+            warns = (entry["server_metrics"].get("warnings") or [])
+            if warns:
+                lines.append(f"> Server metrics warnings for {entry['tag']} {entry['level']}: {'; '.join(map(str, warns))}")
+                lines.append("")
+
     summary = {
         "generated_at": generated,
         "mock_detected": mock_detected,
@@ -463,6 +519,17 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             entries = by_run_tag.get(run_summary["tag"])
             if entries:
                 run_summary["time_series"] = entries
+    if server_entries:
+        by_server_tag: dict[str, list[dict[str, Any]]] = {}
+        for entry in server_entries:
+            by_server_tag.setdefault(entry["tag"], []).append({
+                "level": entry["level"],
+                **entry["server_metrics"],
+            })
+        for run_summary in run_summaries:
+            entries = by_server_tag.get(run_summary["tag"])
+            if entries:
+                run_summary["server_metrics"] = entries
     return "\n".join(lines), summary
 
 
