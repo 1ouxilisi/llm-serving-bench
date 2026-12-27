@@ -80,7 +80,7 @@ def _open_level(rate: float, tps: float, ttft: float, n: int = 8, fail: int = 0,
 def _fake_open_run(tag: str, levels: list[dict]) -> dict:
     d = _fake_run(tag, levels)
     d.update({
-        "schema_version": "2.3", "load_mode": "open", "num_prompts": None,
+        "schema_version": "2.4", "load_mode": "open", "num_prompts": None,
         "request_rates": [float(lv["request_rate_rps"]) for lv in levels],
         "duration_s": 2.0, "arrival_process": "constant",
     })
@@ -167,7 +167,7 @@ def test_load_prompt_file_and_request_selection(tmp_path):
 def test_report_dataset_replay_metadata():
     run = _fake_run("replay_tp1_cache_on", [_level(1, 100.0, 200.0)])
     run.update({
-        "schema_version": "2.3", "prompt_mode": "dataset",
+        "schema_version": "2.4", "prompt_mode": "dataset",
         "prompt_file": {"type": "jsonl", "name": "w.jsonl", "sha256": "0" * 64,
                         "records": 4, "multi_turn_records": 2, "max_tokens_overrides": 2},
     })
@@ -175,6 +175,88 @@ def test_report_dataset_replay_metadata():
     assert "dataset(4 rec, 2 multi-turn)" in report
     assert summary["runs"][0]["prompt_file"]["records"] == 4
     assert summary["runs"][0]["prompt_mode"] == "dataset"
+
+
+def test_summarize_timeseries_buckets_and_drift():
+    results = [
+        {"ok": True, "ttft_ms": 100.0, "tpot_ms": 10.0, "latency_ms": 300.0, "tokens": 50, "finished_s": 0.9},
+        {"ok": True, "ttft_ms": 100.0, "tpot_ms": 10.0, "latency_ms": 300.0, "tokens": 50, "finished_s": 1.5},
+        {"ok": False, "err": "HTTP 500", "latency_ms": 50.0, "finished_s": 1.8},
+        {"ok": True, "ttft_ms": 120.0, "tpot_ms": 10.0, "latency_ms": 300.0, "tokens": 60, "finished_s": 2.4},
+        {"ok": True, "ttft_ms": 100.0, "tpot_ms": 10.0, "latency_ms": 300.0, "tokens": 70, "finished_s": 3.2},
+    ]
+    series, stability = bench.summarize_timeseries(
+        results, 1.0, 4.0, slo_ttft_ms=150.0, slo_tpot_ms=20.0
+    )
+    assert len(series) == 4
+    assert [b["n"] for b in series] == [1, 2, 1, 1]
+    assert series[0]["output_tps"] == 50.0
+    assert series[1]["error_rate"] == 0.5 and series[1]["slo_attainment"] == 0.5
+    assert series[2]["ttft_p95_ms"] == 120.0
+    assert series[3]["slo_attainment"] == 1.0
+    assert stability["mean_output_tps"] == 57.5
+    assert stability["output_tps_drift_pct"] == 30.0
+    assert stability["ttft_p95_drift_pct"] == 10.0
+    assert stability["output_tps_cv_pct"] is not None and stability["output_tps_cv_pct"] > 0
+    assert stability["error_buckets"] == 1
+    assert stability["max_error_rate"] == 0.5
+    assert stability["slo_attainment_min"] == 0.5
+    assert stability["non_empty_buckets"] == 4 and stability["total_buckets"] == 4
+
+    # Empty buckets are preserved and excluded from stability stats.
+    series2, stability2 = bench.summarize_timeseries(
+        [{"ok": True, "ttft_ms": 10.0, "tpot_ms": 1.0, "latency_ms": 20.0, "tokens": 8, "finished_s": 0.5}],
+        1.0, 3.0,
+    )
+    assert [b["n"] for b in series2] == [1, 0, 0]
+    assert series2[1]["ttft_p95_ms"] is None
+    assert stability2["non_empty_buckets"] == 1 and stability2["total_buckets"] == 3
+    assert stability2["output_tps_drift_pct"] is None
+
+    series3, stability3 = bench.summarize_timeseries(
+        [{"ok": True, "ttft_ms": 10.0, "tpot_ms": 1.0, "latency_ms": 20.0, "tokens": 10, "finished_s": 2.2}],
+        1.0, 2.5,
+    )
+    assert [b["n"] for b in series3] == [0, 0, 1]
+    assert series3[2]["partial"] is True and series3[2]["duration_s"] == 0.5
+    assert series3[2]["output_tps"] == 20.0
+    assert stability3["partial_buckets"] == 1 and stability3["stability_buckets"] == 1
+    with pytest.raises(ValueError):
+        bench.summarize_timeseries([], 0.0, 1.0)
+
+
+def test_report_timeseries_section_and_summary():
+    run = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    lv = run["levels"][0]
+    lv.update({
+        "soak": True, "duration_s": 2.0,
+        "series": [
+            {"bucket": 0, "start_s": 0.0, "end_s": 1.0, "n": 4, "ok": 4, "fail": 0,
+             "error_rate": 0.0, "output_tps": 100.0, "rps": 1.0, "ttft_p50_ms": 100.0,
+             "ttft_p95_ms": 200.0, "ttft_p99_ms": 200.0, "tpot_p95_ms": 2.0,
+             "latency_p95_ms": 400.0, "slo_ok": 4, "slo_attainment": 1.0},
+            {"bucket": 1, "start_s": 1.0, "end_s": 2.0, "n": 4, "ok": 3, "fail": 1,
+             "error_rate": 0.25, "output_tps": 80.0, "rps": 0.75, "ttft_p50_ms": 110.0,
+             "ttft_p95_ms": 220.0, "ttft_p99_ms": 220.0, "tpot_p95_ms": 2.5,
+             "latency_p95_ms": 450.0, "slo_ok": 3, "slo_attainment": 0.75},
+        ],
+        "stability": {
+            "bucket_seconds": 1.0, "total_buckets": 2, "non_empty_buckets": 2,
+            "mean_output_tps": 90.0, "output_tps_cv_pct": 11.1,
+            "output_tps_drift_pct": -20.0, "ttft_p95_drift_pct": 10.0,
+            "error_buckets": 1, "max_error_rate": 0.25, "slo_attainment_min": 0.75,
+        },
+    })
+    run.update({"schema_version": "2.4", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    report, summary = analyze.build_report([run])
+    assert "## 6. Time-series stability (soak)" in report
+    assert "### Time series: soak_tp1_cache_on c=1" in report
+    assert "25.0%" in report and "-20.0%" in report
+    run_summary = summary["runs"][0]
+    assert run_summary["soak_seconds"] == 2.0
+    assert run_summary["bucket_seconds"] == 1.0
+    assert run_summary["time_series"][0]["stability"]["bucket_seconds"] == 1.0
+    assert len(run_summary["time_series"][0]["series"]) == 2
 
 
 def test_arrival_offsets_constant_and_poisson():
@@ -266,7 +348,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
             [sys.executable, str(ROOT / "bench.py"),
              "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
              "--load-mode", "open", "--request-rate", "10,20", "--duration", "0.2",
-             "--arrival-process", "constant", "--input-tokens", "64",
+             "--arrival-process", "constant", "--bucket-seconds", "0.1", "--input-tokens", "64",
              "--output-tokens", "16", "--warmup", "0",
              "--slo-ttft-ms", "1000", "--slo-tpot-ms", "10",
              "--tag", "open_10_20", "--out", str(out)],
@@ -274,7 +356,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.3"
+        assert data["schema_version"] == "2.4"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -285,6 +367,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
             assert lv["n"] == int(round(lv["request_rate_rps"] * 0.2))
             assert lv["ok"] == lv["n"]
             assert lv["slo_attainment"] == 1.0
+            assert len(lv["series"]) >= 2 and lv["stability"]["non_empty_buckets"] >= 1
 
         report_path = tmp_path / "report.md"
         proc2 = subprocess.run(
@@ -516,7 +599,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.3"
+        assert data["schema_version"] == "2.4"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -572,7 +655,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.3"
+        assert data["schema_version"] == "2.4"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -593,6 +676,69 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         assert proc2.returncode == 0, proc2.stderr + proc2.stdout
         report = report_path.read_text(encoding="utf-8")
         assert "dataset(4 rec, 2 multi-turn)" in report
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
+def test_end_to_end_mock_soak_timeseries(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "10"
+    env["MOCK_TOKEN_MS"] = "1"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "soak.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--concurrency", "2", "--soak-seconds", "0.4", "--bucket-seconds", "0.1",
+             "--input-tokens", "64", "--output-tokens", "16", "--warmup", "0",
+             "--slo-ttft-ms", "1000", "--slo-tpot-ms", "20",
+             "--tag", "mock_soak_tp1_cache_on", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.4"
+        assert data["load_mode"] == "closed"
+        assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
+        assert data["num_prompts"] is None
+        assert len(data["levels"]) == 1
+        level = data["levels"][0]
+        assert level["soak"] is True and level["duration_s"] == 0.4
+        assert level["target_concurrency"] == 2
+        assert level["n"] >= 2 and level["ok"] == level["n"] and level["fail"] == 0
+        assert len(level["series"]) >= 2
+        assert level["stability"]["bucket_seconds"] == 0.1
+        assert level["stability"]["non_empty_buckets"] >= 1
+        assert level["stability"]["max_error_rate"] == 0.0
+        assert level["stability"]["slo_attainment_min"] == 1.0
+        for b in level["series"]:
+            if b["n"] > 0:
+                assert b["ttft_p95_ms"] is not None and b["output_tps"] >= 0
+
+        report_path = tmp_path / "report.md"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+             "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        report = report_path.read_text(encoding="utf-8")
+        assert "## 6. Time-series stability (soak)" in report
+        assert "### Time series: mock_soak_tp1_cache_on c=2" in report
+        summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+        assert summary["runs"][0]["soak_seconds"] == 0.4
+        assert summary["runs"][0]["time_series"][0]["stability"]["total_buckets"] >= 2
     finally:
         server.terminate()
         try:
