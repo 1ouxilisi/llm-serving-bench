@@ -5,8 +5,10 @@ Run: python3 -m pytest -q tests
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -63,6 +65,28 @@ def _level(c: int, tps: float, ttft: float, n: int = 8, fail: int = 0,
     return d
 
 
+def _open_level(rate: float, tps: float, ttft: float, n: int = 8, fail: int = 0,
+                *, peak_in_flight: int = 3, tpot: float = 1.0,
+                slo_attainment: float | None = None) -> dict:
+    d = _level(None, tps, ttft, n, fail, tpot=tpot, slo_attainment=slo_attainment)  # type: ignore[arg-type]
+    d.update({
+        "load_mode": "open", "concurrency": None, "request_rate_rps": rate,
+        "duration_s": 2.0, "arrival_process": "constant",
+        "peak_in_flight": peak_in_flight, "avg_in_flight": round(peak_in_flight / 2.0, 2),
+    })
+    return d
+
+
+def _fake_open_run(tag: str, levels: list[dict]) -> dict:
+    d = _fake_run(tag, levels)
+    d.update({
+        "schema_version": "2.2", "load_mode": "open", "num_prompts": None,
+        "request_rates": [float(lv["request_rate_rps"]) for lv in levels],
+        "duration_s": 2.0, "arrival_process": "constant",
+    })
+    return d
+
+
 def test_make_prompt_modes():
     a = bench.make_prompt(130, seed=7, request_index=0, mode="shared")
     b = bench.make_prompt(130, seed=7, request_index=1, mode="shared")
@@ -95,6 +119,142 @@ def test_parse_tag():
     assert analyze.parse_tag("tp2_cache_off") == {"mock": False, "tp": 2, "cache": "off"}
     assert analyze.parse_tag("mock_tp1_cache_on") == {"mock": True, "tp": 1, "cache": "on"}
     assert analyze.parse_tag("custom_run") is None
+
+
+def test_parse_request_rates():
+    assert bench.parse_request_rates("2, 4.5,8") == [2.0, 4.5, 8.0]
+    for bad in ("", "0", "-1", "abc", "nan", "inf"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            bench.parse_request_rates(bad)
+
+
+def test_arrival_offsets_constant_and_poisson():
+    const = bench.build_arrival_offsets(5.0, 2.0, "constant", random.Random(1))
+    assert len(const) == 10
+    assert const[0] == 0.0 and const[1] == pytest.approx(0.2)
+    assert all(at < 2.0 for at in const)
+
+    poisson = bench.build_arrival_offsets(5.0, 2.0, "poisson", random.Random(1))
+    assert len(poisson) >= 1 and poisson[0] == 0.0
+    assert all(a < b for a, b in zip(poisson, poisson[1:]))
+    assert all(at < 2.0 for at in poisson)
+    with pytest.raises(ValueError):
+        bench.build_arrival_offsets(0.0, 2.0, "constant", random.Random(1))
+
+
+def test_summarize_open_level_fields():
+    results = [
+        {"ok": True, "ttft_ms": 100.0, "tpot_ms": 2.0, "latency_ms": 300.0, "tokens": 50, "prompt_tokens": 128},
+        {"ok": False, "err": "boom", "latency_ms": 50.0},
+    ]
+    s = bench.summarize_level(
+        None, results, 2.0, 32,
+        slo_ttft_ms=500.0, slo_tpot_ms=5.0, load_mode="open",
+        request_rate_rps=4.0, duration_s=2.0, arrival_process="poisson",
+        peak_in_flight=3, avg_in_flight=1.234,
+    )
+    assert s["load_mode"] == "open" and s["concurrency"] is None
+    assert s["request_rate_rps"] == 4.0 and s["duration_s"] == 2.0
+    assert s["peak_in_flight"] == 3 and s["avg_in_flight"] == 1.23
+    assert s["error_rate"] == 0.5 and s["slo_attainment"] == 0.5
+    assert s["output_tps"] == 25.0 and s["rps"] == 0.5
+
+
+def test_report_open_loop_section_and_summary():
+    run = _fake_open_run("open_2_4", [
+        _open_level(2.0, 100.0, 200.0, slo_attainment=1.0),
+        _open_level(4.0, 180.0, 320.0, peak_in_flight=4, slo_attainment=0.75),
+    ])
+    run["slo_ttft_ms"] = 500.0
+    report, summary = analyze.build_report([run])
+    assert "### Open-loop request rate" in report
+    assert "r=2rps" in report and "r=4rps" in report
+    assert "### Closed-loop concurrency" in report
+    assert "No closed-loop runs." in report
+    assert summary["runs"][0]["load_mode"] == "open"
+    assert summary["runs"][0]["request_rates"] == [2.0, 4.0]
+    assert summary["runs"][0]["peak"]["request_rate_rps"] == 4.0
+    assert "| open_2_4 | 4 | 4 | 180.0 |" in report
+
+
+def test_gate_open_loop_levels():
+    base = _fake_open_run("open_base", [
+        _open_level(2.0, 100.0, 200.0, tpot=2.0, slo_attainment=1.0),
+        _open_level(4.0, 300.0, 500.0, tpot=2.0, slo_attainment=0.9),
+    ])
+    cand = _fake_open_run("open_cand", [
+        _open_level(2.0, 100.0, 200.0, tpot=2.0, slo_attainment=1.0),
+        _open_level(4.0, 250.0, 700.0, fail=1, tpot=3.0, slo_attainment=0.5),
+    ])
+    result = gate.evaluate_gate(base, cand, max_slo_drop_points=5.0)
+    assert result["passed"] is False
+    assert result["levels"][0]["load_mode"] == "open"
+    assert result["levels"][1]["request_rate_rps"] == 4.0
+    assert {"output_tps", "ttft_p95_ms", "tpot_p95_ms", "error_rate", "slo_attainment"} <= {
+        f["metric"] for f in result["failures"]
+    }
+    md = gate.render_markdown(result)
+    assert "Result: FAIL" in md and "r=4rps" in md
+
+    missing = gate.evaluate_gate(base, _fake_open_run("open_one", [_open_level(2.0, 100.0, 200.0)]))
+    assert missing["passed"] is False and missing["missing_in_candidate"] == [4.0]
+
+
+def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "0"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "open_10_20.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--load-mode", "open", "--request-rate", "10,20", "--duration", "0.2",
+             "--arrival-process", "constant", "--input-tokens", "64",
+             "--output-tokens", "16", "--warmup", "0",
+             "--slo-ttft-ms", "1000", "--slo-tpot-ms", "10",
+             "--tag", "open_10_20", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.2"
+        assert data["load_mode"] == "open"
+        assert data["request_rates"] == [10.0, 20.0]
+        assert data["duration_s"] == 0.2
+        assert [lv["request_rate_rps"] for lv in data["levels"]] == [10.0, 20.0]
+        for lv in data["levels"]:
+            assert lv["load_mode"] == "open" and lv["concurrency"] is None
+            assert lv["peak_in_flight"] >= 1 and lv["avg_in_flight"] >= 0
+            assert lv["n"] == int(round(lv["request_rate_rps"] * 0.2))
+            assert lv["ok"] == lv["n"]
+            assert lv["slo_attainment"] == 1.0
+
+        report_path = tmp_path / "report.md"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+             "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        report = report_path.read_text(encoding="utf-8")
+        assert "### Open-loop request rate" in report
+        assert "r=10rps" in report and "r=20rps" in report
+        summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+        assert summary["runs"][0]["load_mode"] == "open"
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
 
 
 def test_summarize_level_handles_failures():
@@ -307,7 +467,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.1"
+        assert data["schema_version"] == "2.2"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
