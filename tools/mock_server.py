@@ -26,9 +26,17 @@ import time
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 app = FastAPI(title="llm-serving-bench mock server", version="2.0")
+
+_METRICS: dict[str, int] = {
+    "prompt_tokens": 0,
+    "generation_tokens": 0,
+    "success": 0,
+    "cache_queries": 0,
+}
+_IN_FLIGHT = 0
 
 
 def _prefill_s() -> float:
@@ -49,6 +57,30 @@ async def models() -> dict[str, Any]:
     return {"object": "list", "data": [{"id": "mock", "object": "model", "owned_by": "mock"}]}
 
 
+@app.get("/metrics")
+async def metrics() -> PlainTextResponse:
+    """Expose vLLM-style Prometheus metrics for server-telemetry smoke tests."""
+    lines = [
+        "# TYPE vllm:num_requests_running gauge",
+        f'vllm:num_requests_running{{model_name="mock"}} {float(_IN_FLIGHT)}',
+        "# TYPE vllm:num_requests_waiting gauge",
+        'vllm:num_requests_waiting{model_name="mock"} 0.0',
+        "# TYPE vllm:gpu_cache_usage_perc gauge",
+        'vllm:gpu_cache_usage_perc{model_name="mock"} 0.25',
+        "# TYPE vllm:prompt_tokens_total counter",
+        f'vllm:prompt_tokens_total{{model_name="mock"}} {_METRICS["prompt_tokens"]}',
+        "# TYPE vllm:generation_tokens_total counter",
+        f'vllm:generation_tokens_total{{model_name="mock"}} {_METRICS["generation_tokens"]}',
+        "# TYPE vllm:request_success_total counter",
+        f'vllm:request_success_total{{finished_reason="length",model_name="mock"}} {_METRICS["success"]}',
+        "# TYPE vllm:prefix_cache_queries_total counter",
+        f'vllm:prefix_cache_queries_total{{model_name="mock"}} {_METRICS["cache_queries"]}',
+        "# TYPE vllm:prefix_cache_hits_total counter",
+        'vllm:prefix_cache_hits_total{model_name="mock"} 0',
+    ]
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
 @app.post("/v1/chat/completions")
 async def chat(req: Request):
     try:
@@ -63,9 +95,16 @@ async def chat(req: Request):
     model = str(body.get("model") or "mock")
     stream = bool(body.get("stream", False))
     created = int(time.time())
+    global _IN_FLIGHT
+    _IN_FLIGHT += 1
+    _METRICS["prompt_tokens"] += prompt_tokens
+    _METRICS["cache_queries"] += prompt_tokens
 
     if not stream:
         await asyncio.sleep(_prefill_s() + n * _token_s())
+        _METRICS["generation_tokens"] += n
+        _METRICS["success"] += 1
+        _IN_FLIGHT = max(0, _IN_FLIGHT - 1)
         return {
             "id": "mock-chatcmpl",
             "object": "chat.completion",
@@ -76,27 +115,33 @@ async def chat(req: Request):
         }
 
     async def gen():
-        await asyncio.sleep(_prefill_s())
-        for _ in range(n):
-            chunk = {
+        global _IN_FLIGHT
+        try:
+            await asyncio.sleep(_prefill_s())
+            for _ in range(n):
+                chunk = {
+                    "id": "mock-chatcmpl",
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(chunk)}\n\n"
+                await asyncio.sleep(_token_s())
+            last = {
                 "id": "mock-chatcmpl",
                 "object": "chat.completion.chunk",
                 "created": created,
                 "model": model,
-                "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": n, "total_tokens": prompt_tokens + n},
             }
-            yield f"data: {json.dumps(chunk)}\n\n"
-            await asyncio.sleep(_token_s())
-        last = {
-            "id": "mock-chatcmpl",
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
-            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": n, "total_tokens": prompt_tokens + n},
-        }
-        yield f"data: {json.dumps(last)}\n\n"
-        yield "data: [DONE]\n\n"
+            yield f"data: {json.dumps(last)}\n\n"
+            yield "data: [DONE]\n\n"
+            _METRICS["generation_tokens"] += n
+            _METRICS["success"] += 1
+        finally:
+            _IN_FLIGHT = max(0, _IN_FLIGHT - 1)
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 

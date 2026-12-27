@@ -69,6 +69,8 @@ jobs:
           BUCKET_SECONDS: "0.5"
           MOCK_PREFILL_MS: "10"
           MOCK_TOKEN_MS: "1"
+          METRICS_URL: http://127.0.0.1:18003/metrics
+          METRICS_INTERVAL: "0.1"
           PORT: "18003"
           RESULTS_DIR: results/mock-ci-soak
 
@@ -78,3 +80,9 @@ jobs:
             --baseline results/mock-ci/mock_tp1_cache_on.json \
             --candidate results/mock-ci/mock_tp1_cache_on.json \
             --out results/mock-ci/gate.md --json-out results/mock-ci/gate.json
+          python gate.py \
+            --baseline results/mock-ci-soak/mock_tp1_cache_on.json \
+            --candidate results/mock-ci-soak/mock_tp1_cache_on.json \
+            --max-output-tps-drift-pct 50 --max-ttft-p95-drift-pct 100 \
+            --max-output-tps-cv-pct 200 --min-stability-slo-attainment 0.9 \
+            --out results/mock-ci-soak/gate.md --json-out results/mock-ci-soak/gate.json
