@@ -133,11 +133,15 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
 
     # 1. Run summary
     has_slo = any(peak_level(r).get("slo_attainment") is not None for r in runs)
+    has_tool_calls = any(int(peak_level(r).get("tool_call_requests", 0) or 0) > 0 for r in runs)
     header = "| tag | model | prompt mode/style | peak output tok/s | tok/s/stream @peak | avg out tok @peak | peak at | TTFT p95 @peak | TPOT p50 @peak | error rate @peak |"
     divider = "|---|---|---|---|---|---|---|---|---|---|"
     if has_slo:
         header += " SLO attain @peak | goodput rps @peak |"
         divider += "---|---|"
+    if has_tool_calls:
+        header += " tool calls @peak |"
+        divider += "---|"
     lines.extend(["## 1. Run summary", "", header, divider])
     run_summaries = []
     for r in runs:
@@ -187,6 +191,9 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             records = pf.get("records", "?")
             multi = pf.get("multi_turn_records", 0)
             prompt_desc = f"dataset({records} rec, {multi} multi-turn)"
+            tool_records = pf.get("tool_records", 0)
+            if tool_records:
+                prompt_desc = f"dataset({records} rec, {multi} multi-turn, {tool_records} with tools)"
         else:
             prompt_desc = f"{r.get('prompt_mode', 'shared')}/{r.get('prompt_style', 'words')}"
         row = (
@@ -200,6 +207,10 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             slo_txt = f"{float(slo_val) * 100:.1f}%" if isinstance(slo_val, (int, float)) else "n/a"
             goodput_txt = f"{float(goodput_val):.2f}" if isinstance(goodput_val, (int, float)) else "n/a"
             row += f" {slo_txt} | {goodput_txt} |"
+        if has_tool_calls:
+            tc_val = peak.get("tool_call_rate")
+            tc_txt = f"{float(tc_val) * 100:.1f}%" if isinstance(tc_val, (int, float)) else "n/a"
+            row += f" {tc_txt} |"
         lines.append(row)
     lines.append("")
 
