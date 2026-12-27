@@ -12,6 +12,7 @@ param(
     [int]$MaxBatchTokens = 0,
     [string]$Concurrency = '1,2,4',
     [int]$NumPrompts = 6,
+    [ValidateSet('shared', 'varied')][string]$PromptMode = 'shared',
     [switch]$UnloadOllama,
     [switch]$IncludeOllama,
     [string]$ResultsSubdir = 'local_tp1_cache_instruct'
@@ -137,6 +138,20 @@ function Start-Vllm {
             Log ("[{0}] vllm exited code={1}" -f $Mode, $p.ExitCode)
             return @{ Proc = $null; Status = 'START_FAILED' }
         }
+        $ollamaResident = @()
+        foreach ($port in 11434, 11435) {
+            try {
+                $ops = Invoke-RestMethod -Uri "http://127.0.0.1:$port/api/ps" -TimeoutSec 3
+                foreach ($om in @($ops.models)) {
+                    if ($om.name -and $om.size_vram -gt 0) { $ollamaResident += "$port`:$($om.name)" }
+                }
+            } catch {}
+        }
+        if ($ollamaResident.Count -gt 0) {
+            Log ("[{0}] ollama model reloaded during startup ({1}); aborting our vllm" -f $Mode, ($ollamaResident -join ', '))
+            Stop-Vllm $p
+            return @{ Proc = $null; Status = 'PREEMPTED_BY_OLLAMA_DURING_START' }
+        }
         if ((Get-BusyRunners).Count -gt 0) {
             Log ("[{0}] runner appeared during startup; aborting our vllm" -f $Mode)
             Stop-Vllm $p
@@ -182,7 +197,7 @@ function Run-Mode {
     $benchStart = Get-Date
     Set-Status ("BENCH_RUNNING cache={0}" -f $Mode)
     Set-Location -LiteralPath $bench
-    & python bench.py --base-url http://127.0.0.1:8010/v1 --model qwen2.5-0.5b-instruct --concurrency $Concurrency --num-prompts $NumPrompts --input-tokens 256 --output-tokens 64 --warmup 2 --timeout 60 --prompt-style instruct --tag $tag --out $outJson *>> $benchLog
+    & python bench.py --base-url http://127.0.0.1:8010/v1 --model qwen2.5-0.5b-instruct --concurrency $Concurrency --num-prompts $NumPrompts --input-tokens 256 --output-tokens 64 --warmup 2 --timeout 60 --prompt-mode $PromptMode --prompt-style instruct --tag $tag --out $outJson *>> $benchLog
     $benchRc = $LASTEXITCODE
     $benchEnd = Get-Date
     $dur = [math]::Round(($benchEnd - $benchStart).TotalSeconds, 1)
@@ -214,14 +229,19 @@ function Run-Mode {
 
 function Run-OllamaRef {
     if ((Get-BusyRunners).Count -gt 0) { return 'PREEMPTED_BEFORE_OLLAMA' }
-    $tag = 'local_ollama_instruct_qwen25_05b'
+    if ($PromptMode -eq 'varied') {
+        $tag = 'local_ollama_varied_qwen25_05b'
+        $benchLog = Join-Path $outDir 'bench_ollama_varied.log'
+    } else {
+        $tag = 'local_ollama_instruct_qwen25_05b'
+        $benchLog = Join-Path $outDir 'bench_ollama_instruct.log'
+    }
     $outJson = Join-Path $outDir ($tag + '.json')
     if (Test-Path -LiteralPath $outJson) { Remove-Item -LiteralPath $outJson -Force }
-    $benchLog = Join-Path $outDir 'bench_ollama_instruct.log'
     $benchStart = Get-Date
-    Set-Status 'BENCH_RUNNING ollama=instruct'
+    Set-Status ("BENCH_RUNNING ollama={0}" -f $PromptMode)
     Set-Location -LiteralPath $bench
-    & python bench.py --base-url http://127.0.0.1:11435/v1 --model qwen2.5:0.5b --concurrency $Concurrency --num-prompts $NumPrompts --input-tokens 256 --output-tokens 64 --warmup 2 --timeout 180 --prompt-style instruct --tag $tag --out $outJson *>> $benchLog
+    & python bench.py --base-url http://127.0.0.1:11435/v1 --model qwen2.5:0.5b --concurrency $Concurrency --num-prompts $NumPrompts --input-tokens 256 --output-tokens 64 --warmup 2 --timeout 180 --prompt-mode $PromptMode --prompt-style instruct --tag $tag --out $outJson *>> $benchLog
     $benchRc = $LASTEXITCODE
     $benchEnd = Get-Date
     $dur = [math]::Round(($benchEnd - $benchStart).TotalSeconds, 1)
@@ -242,7 +262,7 @@ function Run-OllamaRef {
 }
 
 Set-Status 'STARTING'
-Log ("run_local_matrix start cache={0} max_minutes={1} attempts={2} min_free={3}MiB unload_ollama={4} include_ollama={5}" -f $Cache, $MaxMinutes, $Attempts, $MinFreeMiB, $UnloadOllama, $IncludeOllama)
+Log ("run_local_matrix start cache={0} prompt_mode={1} max_minutes={2} attempts={3} min_free={4}MiB unload_ollama={5} include_ollama={6}" -f $Cache, $PromptMode, $MaxMinutes, $Attempts, $MinFreeMiB, $UnloadOllama, $IncludeOllama)
 
 $modes = @('on', 'off')
 if ($Cache -ne 'both') { $modes = @($Cache) }
@@ -262,7 +282,7 @@ foreach ($mode in $modes) {
         if ($rc -eq 'DONE') {
             $done = $true
             $results[$mode] = 'DONE'
-        } elseif ($rc -eq 'PREEMPTED_DURING_START' -or $rc -eq 'PREEMPTED_BEFORE_START' -or $rc -eq 'PREEMPTED_BEFORE_BENCH' -or $rc -eq 'CONTENDED_DURING_BENCH_DISCARDED') {
+        } elseif ($rc -eq 'PREEMPTED_DURING_START' -or $rc -eq 'PREEMPTED_BY_OLLAMA_DURING_START' -or $rc -eq 'PREEMPTED_BEFORE_START' -or $rc -eq 'PREEMPTED_BEFORE_BENCH' -or $rc -eq 'CONTENDED_DURING_BENCH_DISCARDED') {
             $results[$mode] = $rc
             Start-Sleep -Seconds 5
         } else {
