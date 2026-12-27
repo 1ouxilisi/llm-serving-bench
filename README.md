@@ -1,2 +1,174 @@
 # llm-serving-bench
-Benchmark TTFT/TPOT/throughput, concurrency, TP scaling and prefix caching for OpenAI-compatible LLM serving.
+
+vLLM 多卡部署压测：**TP scaling × prefix caching × 并发曲线**。
+一个模型，TP=1/2/4 多套参数，产出 TTFT / TPOT / 吞吐 / 错误率，回答“多卡值不值、缓存省多少、并发拐点在哪”。
+
+当前版本：**v2**（2026-12-25 升级）。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+
+## 快速验证（CPU，无需 GPU/Docker）
+
+```bash
+python3 -m pip install -r requirements.txt
+MOCK=1 ./run_all.sh
+```
+
+会启动 `tools/mock_server.py`，跑 `TP {1,2} × cache {on,off} × 并发 {1,4}` 四个点，生成：
+
+- `results/mock/report.md` — Markdown 报告（运行汇总、TP scaling、prefix caching、并发曲线）
+- `results/mock/summary.json` — 机器可读摘要
+- `results/mock/mock_tp*.json` — 每个点的原始结果
+
+> mock 结果只验证压测链路（流式解析、usage、分位数、报告生成），**不是 GPU 性能**；报告会自动标注 “Mock data detected”。
+
+## 本地 Windows + WSL 单卡（RTX 5060 Laptop 8GB 已跑通）
+
+本机 Docker Engine 跑在 WSL Ubuntu 里，`docker info` 只有 `runc`，**没有 NVIDIA container runtime**，所以 `docker run --gpus all` 不可用；但 WSL 原生已经能直接用 CUDA：
+
+- WSL：Ubuntu 24.04，`nvidia-smi` 正常，PyTorch `2.15.0+cu132` `torch.cuda.is_available() == True`
+- WSL 内已装 vLLM `0.34.0`，模型目录 `/root/models/qwen2.5-0.5b-instruct`
+- 本地 Ollama：直连实例 `http://127.0.0.1:11435/v1`（`11434` 经代理，压测统一用 11435）
+
+```powershell
+# 1) 本地 Ollama 单点压测（Windows 侧直接跑 bench.py）
+python bench.py --base-url http://127.0.0.1:11435/v1 --model qwen2.5:0.5b `
+  --concurrency 1,2,4 --num-prompts 6 --input-tokens 256 --output-tokens 64 `
+  --warmup 2 --timeout 180 --tag local_ollama_qwen25_05b `
+  --out results\local\local_ollama_qwen25_05b.json
+
+# 2) WSL 原生 vLLM 默认 CUDA Graph（GPU 独占时用；首次捕获约 170s）
+wsl -e bash -lc "exec vllm serve /root/models/qwen2.5-0.5b-instruct --served-model-name qwen2.5-0.5b-instruct --host 0.0.0.0 --port 8010 --max-model-len 2048 --gpu-memory-utilization 0.55 --max-num-seqs 8"
+python bench.py --base-url http://127.0.0.1:8010/v1 --model qwen2.5-0.5b-instruct `
+  --concurrency 1,2,4 --num-prompts 6 --input-tokens 256 --output-tokens 64 `
+  --warmup 2 --timeout 60 --tag local_vllm_cudagraph_qwen25_05b `
+  --out results\local_vllm_clean_cudagraph\local_vllm_cudagraph_qwen25_05b.json
+python analyze.py results\local_vllm_clean_cudagraph --out results\local_vllm_clean_cudagraph\report.md --json-out results\local_vllm_clean_cudagraph\summary.json
+```
+
+**已跑通的独占 GPU 压测结果**（qwen2.5 0.5B，`--concurrency 1,2,4 --num-prompts 6 --input-tokens 256 --output-tokens 64`，0% 错误）：
+
+| 路径 | 峰值 output tok/s | 并发 | TTFT p95 | TPOT p50 | 结果目录 |
+|---|---:|---:|---:|---:|---|
+| 本地 Ollama `qwen2.5:0.5b` | 279.9 | c=2 | 151.5 ms | 3.1 ms | `results\local\` |
+| WSL vLLM **CUDA Graph**（默认） | 254.9 | c=4 | 108.8 ms | 3.91 ms | `results\local_vllm_clean_cudagraph\` |
+| WSL vLLM **eager**（`--enforce-eager`） | 45.5 | c=4 | 226.4 ms | 62.64 ms | `results\local_vllm_clean\` |
+
+- 三条结果均为 **独占 GPU** 干净数据（vLLM 两次均由 `gap_bench` / `run_vllm_cudagraph` 抓住安全任务空隙启动，启动与压测期间无其他 runner，结束时 GPU 显存已释放）。
+- 结论：WSL 原生 vLLM 能跑，但必须用默认 CUDA Graph；`--enforce-eager` 在此 WSL 小模型上吞吐会掉到约 1/5（45.5 vs 254.9 tok/s），只适合排障。
+- 0.5B 小模型上 vLLM CUDA Graph 与 Ollama 吞吐同一量级（254.9 @c=4 vs 279.9 @c=2），但 vLLM 的 TTFT 更低（108.8ms vs 151.5ms @各自峰值点）。
+- 合并对比报告：`results\local_combined\report.md` / `summary.json`（同参数三路：Ollama、vLLM CUDA Graph、vLLM eager）。
+- `results\local\` 是 Ollama 结果；`results\local_vllm_clean\` 是干净 eager 结果；`results\local_vllm_clean_cudagraph\` 是干净 CUDA Graph 结果；`results\local_vllm\` 是之前抢卡失败存档；`results\local_vllm_contended\` 是抢卡试跑日志，**均不作性能结论**。
+- 守候脚本：`tools\gap_bench.ps1` 会等安全 runner 消失 15s、卸载 Ollama、起 eager vLLM，若 runner 回来立即中止自己的 vLLM；`tools\run_vllm_cudagraph.ps1` 在干净窗口跑默认 CUDA Graph 压测。默认 CUDA Graph 冷启动约 170s（FULL graph 捕获约 160s），eager 约 65s。
+- 可复用单卡矩阵：`tools\run_local_matrix.ps1` 在 GPU 空闲窗口跑 `tp1_cache_on` / `tp1_cache_off`（默认 CUDA Graph；关闭缓存使用 `--disable-prefix-caching`），统一使用 `--prompt-style instruct`，并可用 `-IncludeOllama` 追加同 prompt 口径的 Ollama 对照；被其他 runner 抢占时丢弃该次 JSON 并重试，结束后生成 `results\local_tp1_cache_instruct\report.md`：
+
+  ```powershell
+  pwsh -File tools\run_local_matrix.ps1 -Cache both -QuietSeconds 15 -MaxMinutes 30 -UnloadOllama -IncludeOllama
+  ```
+
+  运行条件：GPU 空闲且本机没有其他 AI 安全评测 runner 在跑；脚本只会在安静窗口启动，遇到其他任务恢复会停掉自己的 vLLM 并丢弃当次结果，不会抢卡或杀其他进程。占用检测同时覆盖 `run_*.py`、`injecagent_runner.py`、`eval_suite.py` 及其他会话 `.sessions/...` 下的评测脚本；空闲后会周期性尝试卸载驻留的 Ollama 模型再复测显存，避免被其他会话留下的显存占满而空等。若整个等待期都被占用，状态写为 `PARTIAL`/`NO_QUIET_WINDOW`。共享机器上建议加 `-QuietSeconds 120 -MaxMinutes 300` 等完整空窗；也可用 `-MaxNumSeqs`、`-Concurrency`、`-NumPrompts` 缩短单次测试。
+- **instruct + cache on/off 实测（2026-12-27，独占 GPU，0% 错误）**：`results\local_tp1_cache_instruct\report.md` / `summary.json`，vLLM 日志确认 `enable_prefix_caching=True` 与 `False` 分别生效。
+
+  | tag | prompt | 实际平均输出 token | 峰值 output tok/s | tok/s/stream @peak | TTFT p95 @peak | TPOT p50 @peak |
+  |---|---|---:|---:|---:|---:|---:|
+  | `tp1_cache_on` | shared/instruct | 64.0 | 571.0 @c=4 | 142.8 | 78.6 ms | 4.01 ms |
+  | `tp1_cache_off` | shared/instruct | 64.0 | 582.2 @c=4 | 145.6 | 84.5 ms | 4.01 ms |
+  | Ollama `qwen2.5:0.5b` | shared/instruct | 23.0 | 274.2 @c=2 | 137.1 | 121.6 ms | 3.14 ms |
+
+  - Prefix caching 的 TTFT p95：c=1 为 74.9→73.9 ms（-1.3%），c=2 为 122.8→87.1 ms（-29.1%），c=4 为 84.5→78.6 ms（-7.0%）。267-token 短前缀 + 0.5B 小模型下缓存主要改善并发时的 TTFT，峰值吞吐差异 -1.9% 属于短测试波动，不能据此说缓存降低吞吐。
+  - instruct prompt 让 vLLM 稳定输出满 64 token（旧随机词串仅约 13）；Ollama 同一 prompt 仍因模型 EOS 平均只输出约 23 token。跨引擎比较请看 `tok/s/stream @peak`（峰值吞吐 ÷ 并发）以及 TTFT/TPOT，不要直接拿聚合 `output tok/s` 对比；报告已增加该列与各并发档缓存对照。
+- 本机 Docker 跑的 Engine 没有 NVIDIA runtime，Docker GPU 路线仍不可用；本地 GPU 压测统一走 WSL 原生 vLLM。
+
+## 真实 GPU 全矩阵（≥4 卡 + Docker + NVIDIA container toolkit）
+
+```bash
+# 0) 多卡参数自检（不启动容器）
+./serve.sh --tp 4 --cache on --dry-run
+# 1) 全矩阵：TP {1,2,4} × cache {on,off} × 并发 {1,4,16,64}
+MODEL=Qwen/Qwen2.5-7B-Instruct TPS="1 2 4" ./run_all.sh
+# 报告：results/gpu/report.md / results/gpu/summary.json
+```
+
+- 本机只有一张 8GB RTX 5060 Laptop，**没有 TP=2/4 真实硬件条件**；`serve.sh --tp 4 --cache on --dry-run` 已验证会生成 `--tensor-parallel-size 4 --enable-prefix-caching` 的 vLLM 命令，但多卡真实数字必须在多卡机器上跑 `TPS="1 2 4" ./run_all.sh`，不要用 mock 结果代替。
+
+单点手动跑：
+
+```bash
+# 只看 docker 命令，不启动
+./serve.sh --tp 2 --cache on --port 8000 --dry-run
+
+./serve.sh --tp 2 --cache on --port 8000           # 起 vLLM，等 /health 就绪
+python3 bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+  --concurrency 1,4,16,64 --num-prompts 32 --input-tokens 512 --output-tokens 256 \
+  --tag tp2_cache_on --out results/gpu/tp2_cache_on.json
+python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gpu/summary.json
+```
+
+## 指标口径
+
+| 指标 | 定义 |
+|---|---|
+| TTFT | 请求发出 → 第一个非空 `content` token 到达（ms） |
+| TPOT | `(总耗时 − TTFT) / (输出 token 数 − 1)`（ms/token） |
+| output tok/s | 本档并发下所有成功请求输出 token 总和 ÷ 墙钟时间 |
+| rps | 成功请求数 ÷ 墙钟时间 |
+| p50/p90/p95/p99 | 最近秩分位数；空样本返回 0 |
+| error_rate | 失败请求数 ÷ 总请求数 |
+| token_source | 优先取服务端 `usage.completion_tokens`；缺 usage 时按 content chunk 数近似（会在 JSON 中标注） |
+
+- `--input-tokens` 是近似值（按 1 词 ≈ 1.3 token 构造）。
+- `--prompt-mode shared`：所有请求共用 prompt，适合测 prefix caching；`varied`：每个请求不同 prompt，减少缓存影响。
+- `--prompt-style words|instruct`：`words` 是旧版随机词串；`instruct` 构造“技术背景 + 问题 + 约 60 词作答”的真实指令 prompt，避免 0.5B 模型只回十几个 token。本地矩阵和真实 GPU 矩阵默认用 `instruct`。
+- 每个并发档默认先 warmup 2 次；档间可加 `--cooldown`。
+- 失败请求不会中断压测，会记录 `errors_sample` 和 `error_rate`；全部失败时退出码为 1。
+
+## 常用环境变量（`run_all.sh` / `serve.sh`）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MOCK=1` | `0` | 走 CPU mock 干跑，不需要 Docker/GPU |
+| `MODEL` | `Qwen/Qwen2.5-7B-Instruct` | Hugging Face 模型 ID |
+| `TPS` | 真实 `1 2 4`；mock `1 2` | 测试的 tensor parallel 档位 |
+| `CONCURRENCY` | 真实 `1,4,16,64`；mock `1,4` | 并发档位 |
+| `NUM_PROMPTS` | 真实 `32`；mock `8` | 每档请求总数 |
+| `INPUT_TOKENS` / `OUTPUT_TOKENS` | 真实 `512` / `256`；mock `128` / `32` | 近似输入 / 最大输出 token |
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | 压测目标地址 |
+| `RESULTS_DIR` | `results/gpu` 或 `results/mock` | 结果目录 |
+| `PROMPT_MODE` | `shared` | `shared` 或 `varied` |
+| `PROMPT_STYLE` | 真实 `instruct`；mock `words` | `words` 或 `instruct` |
+| `WARMUP` / `COOLDOWN` | `2` / `0` | 预热次数 / 档间冷却秒数 |
+| `GPU_MEM_UTIL` / `MAXBATCH` / `MAX_MODEL_LEN` | `0.90` / `8192` / `4096` | vLLM 启动参数 |
+| `VLLM_IMAGE` | `vllm/vllm-openai:latest` | vLLM 镜像 |
+| `BIND_ADDR` | `127.0.0.1` | Docker 端口绑定地址（默认只绑本机） |
+| `READY_TIMEOUT` | `900` | 等 `/health` 的超时秒数 |
+| `CONTINUE_ON_ERROR` | `0` | 某档失败后是否继续跑完其他档 |
+
+`bench.py` 额外参数：`--api-key`（或 `OPENAI_API_KEY`）、`--timeout`、`--seed`、`--warmup`、`--cooldown`、`--prompt-mode`、`--prompt-style`、`--out`。
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `serve.sh` | Docker 起 vLLM；支持 TP / cache / GPUs / 启动参数 / `--dry-run`，等待 `/health` 并打印日志诊断 |
+| `bench.py` | 异步流式压测；TTFT p50/p90/p95/p99、TPOT、吞吐、rps、错误率、原子写 JSON |
+| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；按 tag 去重保留最新 |
+| `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；自动清理容器/子进程，结束后生成报告 |
+| `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`） |
+| `tools/wait_gpu_and_bench.ps1` | 等待本机安全回归结束 + GPU 空闲，卸载 Ollama，自动跑独占 vLLM 压测并写报告（需连续 5 分钟无 runner） |
+| `tools/gap_bench.ps1` | 短空隙守候：等 15s 无 runner 即起 eager vLLM；runner 回来立即中止自己的 vLLM，不杀其他任务 |
+| `tools/run_vllm_cudagraph.ps1` | 干净窗口一次性跑默认 CUDA Graph vLLM 压测并生成报告 |
+| `tools/run_local_matrix.ps1` | 本地单卡可复用矩阵：等待安静窗口，跑 instruct prompt 的 cache on/off（`tp1_cache_on`/`tp1_cache_off`），可加 `-IncludeOllama`；被抢占自动放弃本次数据 |
+| `tests/test_bench.py` | 11 项测试：分位数、prompt 两种风格、汇总、报告、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、mock 端到端 |
+
+## 验证
+
+```bash
+python3 -m pytest -q tests    # Linux/WSL: 11 passed；Windows: 8 passed, 3 skipped（POSIX bash 相关）
+MOCK=1 ./run_all.sh           # 4 个 mock 点，0 失败，生成 results/mock/report.md
+```
+
+## 已知限制
+
+- 云主机无 GPU/Docker/NVIDIA toolkit，只用于 mock 干跑和代码测试；真实性能数据必须在本地 GPU 或其他 GPU 机器上跑，mock 数据不要和真实结果混在同一张表比较。
+- vLLM 0.34 的 cache-off 参数是 `--disable-prefix-caching`（旧版/部分镜像可能是 `--no-enable-prefix-caching`）；`serve.sh` 已改为新参数，并保留 `CACHE_OFF_FLAG=...` 覆盖。
+- 默认 `prompt_style=words` 的旧结果里，Qwen2.5-0.5B-Instruct 平均只输出约 13 个 token（Ollama 约 31 个）；`instruct` 模式下 vLLM 输出满 64 token，但 Ollama 仍平均约 23 token。跨引擎请用 `tok/s/stream @peak`（聚合吞吐 ÷ 并发）以及 TTFT/TPOT，不能直接比较聚合 `output tok/s`；同一引擎内的并发趋势仍可直接看。
+- `bench.py` 只覆盖 OpenAI 兼容的 `/v1/chat/completions` 流式接口，不含 embeddings / rerank / 多轮 agent 场景。
+- prefix caching 比较使用 `shared` prompt，真实缓存命中还取决于服务端缓存策略和请求顺序。
