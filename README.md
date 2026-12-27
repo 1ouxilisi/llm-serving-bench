@@ -295,7 +295,7 @@ python analyze.py results\local_vllm_clean_cudagraph --out results\local_vllm_cl
   # varied prompt 对照（独立目录，避免与 shared 结果混合）
   pwsh -File tools\run_local_matrix.ps1 -Cache both -PromptMode varied -ResultsSubdir local_tp1_cache_varied -QuietSeconds 15 -MaxMinutes 90 -UnloadOllama
   # 带 SLO 的本地矩阵（可选；0 表示关闭）
-  pwsh -File tools\run_local_matrix.ps1 -Cache both -SloTtftMs 150 -SloTpotMs 8 -SloTpotMs 8
+  pwsh -File tools\run_local_matrix.ps1 -Cache both -SloTtftMs 150 -SloTpotMs 8
   ```
 
   运行条件：GPU 空闲且本机没有其他 AI 安全评测 runner 在跑；脚本只会在安静窗口启动，遇到其他任务恢复会停掉自己的 vLLM 并丢弃当次结果，不会抢卡或杀其他进程。占用检测同时覆盖 `run_*.py`、`injecagent_runner.py`、`eval_suite.py` 及其他会话 `.sessions/...` 下的评测脚本；空闲后会周期性尝试卸载驻留的 Ollama 模型再复测显存，避免被其他会话留下的显存占满而空等。若整个等待期都被占用，状态写为 `PARTIAL`/`NO_QUIET_WINDOW`。共享机器上建议加 `-QuietSeconds 120 -MaxMinutes 300` 等完整空窗；也可用 `-MaxNumSeqs`、`-Concurrency`、`-NumPrompts` 缩短单次测试。
@@ -370,7 +370,7 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `MODEL` | `Qwen/Qwen2.5-7B-Instruct` | Hugging Face 模型 ID |
 | `TPS` | 真实 `1 2 4`；mock `1 2` | 测试的 tensor parallel 档位 |
 | `CONCURRENCY` | 真实 `1,4,16,64`；mock `1,4` | 并发档位 |
-| `NUM_PROMPTS` | 真实 `32`；mock `8` | 每档请求总数 |
+| `NUM_PROMPTS` | 真实 `32`；mock `16`；`8` | 每档请求总数 |
 | `INPUT_TOKENS` / `OUTPUT_TOKENS` | 真实 `512` / `256`；mock `128` / `32` | 近似输入 / 最大输出 token |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | 压测目标地址 |
 | `RESULTS_DIR` | `results/gpu` 或 `results/mock` | 结果目录 |
@@ -420,7 +420,7 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `examples/tool_replay_sample.jsonl` | 2 条工具调用示例（1 条单轮 + 1 条多轮，均带 `tools`，含 `tool_choice` 对象与 `max_tokens` 覆盖），用于 `make mock-tools` 与 CI |
 | `examples/tool_loop_sample.jsonl` | 2 条多轮工具回路示例（单轮 + 多轮 messages，均带 `tools`、`tool_results` 与 `max_tokens` 覆盖），用于 `make mock-tool-loop` 与 CI |
 | `examples/gate_soak_base.json` / `examples/gate_soak_candidate.json` | 确定性门禁夹具：带 `stability` 与 `server_metrics` 的 soak 基线/候选（候选轻微退化且在各阈值内），用于 `make gate-example` 与 CI 门禁冒烟，避免真实压测计时抖动 |
-| `tests/test_bench.py` | 44 项测试：分位数、prompt 两种风格、JSONL 流量加载与循环选取、`tools`/`tool_choice`/`tool_results` 加载校验与 `_delta_token_signal` 解析、`_merge_tool_call_delta` 分片拼接、tool call 档位指标与多轮回路指标（`avg_rounds`/`tool_loop_requests`）、SLO/goodput、开环到达计划与汇总、时间序列分桶/漂移/部分桶处理、Prometheus 解析与服务端指标汇总、服务端逐桶对齐（首桶/跨桶/空桶/partial）、报告 SLO/开环/数据集/工具调用列/`rounds @peak` 列/时间序列/服务端指标/服务端逐桶标注、gate 通过/回归/缺失档位（closed & open）/稳定性项/服务端阈值、gate 示例夹具 CLI（通过与严格阈值失败）、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open/replay/tool-calling/tool-loop/soak（含 metrics 与 server_series）mock 端到端 |
+| `tests/test_bench.py` | 44 项测试：分位数、prompt 两种风格、JSONL 流量加载与循环选取、`tools`/`tool_choice`/`tool_results` 加载校验与 `_delta_token_signal` 解析、`_merge_tool_call_delta` 分片拼接、tool call 档位指标与多轮回路指标（`avg_rounds`/`tool_loop_requests`）、SLO/goodput、开环到达计划与汇总、时间序列分桶/漂移/部分桶处理、Prometheus 解析与服务端指标汇总、服务端逐桶对齐（首桶/跨桶/空桶/partial）、报告 SLO/开环/数据集/工具调用列/`rounds @peak` 列/时间序列/服务端指标/服务端逐桶标注、gate 通过/回归/缺失档位（closed & open）/稳定性项/服务端阈值、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open/replay/tool-calling/tool-loop/soak（含 metrics 与 server_series）mock 端到端 |
 
 ## 验证
 

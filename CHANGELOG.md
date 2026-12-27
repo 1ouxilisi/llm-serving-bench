@@ -10,7 +10,7 @@
 - `tools/mock_server.py`（v2.2）：请求消息里已含 `role="tool"` 时改为流式返回普通文本（`finish_reason="length"`），模拟消费工具结果后的最终回答，使 tool loop 可在 CPU 冒烟。
 - `examples/tool_loop_sample.jsonl`（2 条：单轮 + 多轮 messages，均带 `tools`、`tool_results`、`max_tokens` 覆盖）；`run_all.sh` 新增 `MAX_TOOL_ROUNDS`；Makefile 新增 `make mock-tool-loop`（PORT 18014）；CI 新增 tool-loop replay mock 冒烟步骤（PORT 18005）。
 - 新增确定性门禁夹具 `examples/gate_soak_base.json` / `examples/gate_soak_candidate.json`（带 `stability` 与 `server_metrics`，候选轻微退化且在所有阈值内）；`Makefile` 新增 `make gate-example`。CI 门禁冒烟改用夹具验证稳定性/服务端阈值（`PASS`），live soak 产物仅做宽松阈值的 schema/CLI 兼容冒烟，避免共享 runner 的桶级计时抖动误报失败（修复 v0.10.0 首轮 CI Python 3.12 门禁 `exit 2`）。
-- 测试 44 项（Linux 44 passed）：新增 `tool_results` 加载校验、`_merge_tool_call_delta` 分片拼接、档位 `avg_rounds`/`tool_loop_requests` 汇总、报告 `rounds @peak` 列、gate 示例夹具 CLI（通过与严格阈值失败），以及 tool-loop mock 端到端（`rounds=2`、`avg_rounds=2.0`、`tool_loop_requests=4`、`avg_tool_calls=1.0`、`avg_output_tokens=40.0`）。
+- 测试 44 项（Linux 44 passed）：新增 `tool_results` 加载校验、`_merge_tool_call_delta` 分片拼接、档位 `avg_rounds`/`tool_loop_requests` 汇总、报告 `rounds @peak` 列，以及 tool-loop mock 端到端（`rounds=2`、`avg_rounds=2.0`、`tool_loop_requests=4`、`avg_tool_calls=1.0`、`avg_output_tokens=40.0`）。
 
 ## v0.9.0 — 2026-12-27
 
