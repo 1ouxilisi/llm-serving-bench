@@ -80,7 +80,7 @@ def _open_level(rate: float, tps: float, ttft: float, n: int = 8, fail: int = 0,
 def _fake_open_run(tag: str, levels: list[dict]) -> dict:
     d = _fake_run(tag, levels)
     d.update({
-        "schema_version": "2.4", "load_mode": "open", "num_prompts": None,
+        "schema_version": "2.5", "load_mode": "open", "num_prompts": None,
         "request_rates": [float(lv["request_rate_rps"]) for lv in levels],
         "duration_s": 2.0, "arrival_process": "constant",
     })
@@ -167,7 +167,7 @@ def test_load_prompt_file_and_request_selection(tmp_path):
 def test_report_dataset_replay_metadata():
     run = _fake_run("replay_tp1_cache_on", [_level(1, 100.0, 200.0)])
     run.update({
-        "schema_version": "2.4", "prompt_mode": "dataset",
+        "schema_version": "2.5", "prompt_mode": "dataset",
         "prompt_file": {"type": "jsonl", "name": "w.jsonl", "sha256": "0" * 64,
                         "records": 4, "multi_turn_records": 2, "max_tokens_overrides": 2},
     })
@@ -247,7 +247,7 @@ def test_report_timeseries_section_and_summary():
             "error_buckets": 1, "max_error_rate": 0.25, "slo_attainment_min": 0.75,
         },
     })
-    run.update({"schema_version": "2.4", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    run.update({"schema_version": "2.5", "soak_seconds": 2.0, "bucket_seconds": 1.0})
     report, summary = analyze.build_report([run])
     assert "## 6. Time-series stability (soak)" in report
     assert "### Time series: soak_tp1_cache_on c=1" in report
@@ -257,6 +257,154 @@ def test_report_timeseries_section_and_summary():
     assert run_summary["bucket_seconds"] == 1.0
     assert run_summary["time_series"][0]["stability"]["bucket_seconds"] == 1.0
     assert len(run_summary["time_series"][0]["series"]) == 2
+
+
+def test_parse_and_summarize_server_metrics():
+    text = """
+# HELP vllm:num_requests_running Number of running requests
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="m"} 1.0
+vllm:num_requests_waiting{model_name="m"} 2.0
+vllm:gpu_cache_usage_perc{model_name="m"} 0.2
+vllm:prompt_tokens_total{model_name="m"} 100
+vllm:prompt_tokens_total{model_name="m",extra="x"} 0
+vllm:generation_tokens_total{model_name="m"} 0
+vllm:request_success_total{finished_reason="stop",model_name="m"} 0
+vllm:prefix_cache_queries_total{model_name="m"} 50
+vllm:prefix_cache_hits_total{model_name="m"} 10
+vllm:num_preemptions_total{model_name="m"} 0
+vllm:time_to_first_token_seconds_bucket{le="0.1",model_name="m"} 7
+unrelated_metric_total 999
+"""
+    parsed = bench.parse_prometheus_metrics(text)
+    assert parsed["vllm:num_requests_running"] == 1.0
+    assert parsed["vllm:prompt_tokens_total"] == 100.0
+    assert "vllm:time_to_first_token_seconds_bucket" not in parsed
+    assert "unrelated_metric_total" not in parsed
+
+    first = {"t_s": 0.0, "values": parsed}
+    second = {"t_s": 2.0, "values": {
+        "vllm:num_requests_running": 0.0,
+        "vllm:num_requests_waiting": 0.0,
+        "vllm:gpu_cache_usage_perc": 0.5,
+        "vllm:prompt_tokens_total": 200.0,
+        "vllm:generation_tokens_total": 100.0,
+        "vllm:request_success_total": 4.0,
+        "vllm:prefix_cache_queries_total": 100.0,
+        "vllm:prefix_cache_hits_total": 60.0,
+        "vllm:num_preemptions_total": 3.0,
+    }}
+    sm = bench.summarize_server_metrics([second, first])
+    assert sm["enabled"] is True and sm["samples"] == 2 and sm["elapsed_s"] == 2.0
+    assert sm["counters"]["prompt_tokens"] == 100.0
+    assert sm["counters"]["generation_tokens"] == 100.0
+    assert sm["counters"]["request_success"] == 4.0
+    assert sm["counters"]["prefix_cache_queries"] == 50.0
+    assert sm["counters"]["prefix_cache_hits"] == 50.0
+    assert sm["counters"]["preemptions"] == 3.0
+    assert sm["rates"]["prompt_tokens_per_s"] == 50.0
+    assert sm["rates"]["generation_tokens_per_s"] == 50.0
+    assert sm["rates"]["request_success_per_s"] == 2.0
+    assert sm["prefix_cache_hit_rate"] == 1.0
+    assert sm["gauges"]["kv_cache_usage_perc"]["max"] == 0.5
+    assert sm["gauges"]["kv_cache_usage_perc"]["mean"] == 0.35
+    assert sm["gauges"]["num_requests_running"]["max"] == 1.0
+    assert sm["warnings"] == []
+
+    reset = bench.summarize_server_metrics([
+        {"t_s": 0.0, "values": {"vllm:prompt_tokens_total": 100.0}},
+        {"t_s": 1.0, "values": {"vllm:prompt_tokens_total": 5.0}},
+    ])
+    assert reset["counters"]["prompt_tokens"] is None
+    assert any("counter reset" in w for w in reset["warnings"])
+
+    empty = bench.summarize_server_metrics([])
+    assert empty["samples"] == 0 and empty["gauges"] == {}
+
+
+def test_report_server_metrics_section_and_summary():
+    run = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    run.update({"schema_version": "2.5", "soak_seconds": 2.0, "bucket_seconds": 1.0,
+                "metrics_url": "http://127.0.0.1:8000/metrics", "metrics_interval": 0.5})
+    run["levels"][0]["server_metrics"] = {
+        "enabled": True,
+        "samples": 5,
+        "elapsed_s": 2.0,
+        "counters": {"prompt_tokens": 100.0, "generation_tokens": 200.0,
+                     "request_success": 4.0, "prefix_cache_queries": 50.0,
+                     "prefix_cache_hits": 25.0, "preemptions": 0.0},
+        "rates": {"prompt_tokens_per_s": 50.0, "generation_tokens_per_s": 100.0,
+                  "request_success_per_s": 2.0},
+        "prefix_cache_hit_rate": 0.5,
+        "gauges": {
+            "num_requests_running": {"metric": "vllm:num_requests_running", "samples": 5,
+                                     "min": 0.0, "mean": 1.0, "max": 2.0, "last": 0.0},
+            "num_requests_waiting": {"metric": "vllm:num_requests_waiting", "samples": 5,
+                                     "min": 0.0, "mean": 0.0, "max": 0.0, "last": 0.0},
+            "kv_cache_usage_perc": {"metric": "vllm:gpu_cache_usage_perc", "samples": 5,
+                                    "min": 0.2, "mean": 0.3, "max": 0.4, "last": 0.2},
+        },
+        "warnings": ["sample warning"],
+    }
+    report, summary = analyze.build_report([run])
+    assert "## 7. Server metrics (vLLM Prometheus)" in report
+    assert "| soak_tp1_cache_on | c=1 | 5 | 50.0 | 100.0 | 2.00 | 50.0% | 40.0% | 2.0 | 0.0 | 0 |" in report
+    assert "sample warning" in report
+    rs = summary["runs"][0]
+    assert rs["metrics_url"] == "http://127.0.0.1:8000/metrics"
+    assert rs["server_metrics"][0]["level"] == "c=1"
+    assert rs["server_metrics"][0]["prefix_cache_hit_rate"] == 0.5
+
+
+def test_gate_stability_checks():
+    base = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    base.update({"schema_version": "2.5", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    base["levels"][0].update({
+        "soak": True, "duration_s": 2.0,
+        "stability": {
+            "bucket_seconds": 1.0, "total_buckets": 2, "non_empty_buckets": 2,
+            "mean_output_tps": 100.0, "output_tps_cv_pct": 5.0,
+            "output_tps_drift_pct": -5.0, "ttft_p95_drift_pct": 5.0,
+            "error_buckets": 0, "max_error_rate": 0.0, "slo_attainment_min": 1.0,
+        },
+    })
+    cand = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    cand.update({"schema_version": "2.5", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    stable = {
+        "bucket_seconds": 1.0, "total_buckets": 2, "non_empty_buckets": 2,
+        "mean_output_tps": 98.0, "output_tps_cv_pct": 7.0,
+        "output_tps_drift_pct": -8.0, "ttft_p95_drift_pct": 10.0,
+        "error_buckets": 0, "max_error_rate": 0.0, "slo_attainment_min": 0.98,
+    }
+    cand["levels"][0].update({"soak": True, "duration_s": 2.0, "stability": stable})
+    ok = gate.evaluate_gate(
+        base, cand, max_output_tps_cv_pct=10.0, min_stability_slo_attainment=0.95,
+    )
+    assert ok["passed"] is True
+    metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
+    assert {"output_tps_drift_pct", "ttft_p95_drift_pct", "output_tps_cv_pct",
+            "stability_max_error_rate", "stability_slo_attainment_min"} <= metrics
+    assert ok["thresholds"]["max_output_tps_drift_pct"] == 15.0
+    md_ok = gate.render_markdown(ok)
+    assert "Result: PASS" in md_ok and "stability throughput drift" in md_ok
+
+    bad_stable = dict(stable)
+    bad_stable.update({
+        "output_tps_drift_pct": -30.0, "ttft_p95_drift_pct": 40.0,
+        "output_tps_cv_pct": 25.0, "max_error_rate": 0.05, "slo_attainment_min": 0.80,
+    })
+    bad = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    bad.update({"schema_version": "2.5", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    bad["levels"][0].update({"soak": True, "duration_s": 2.0, "stability": bad_stable})
+    res = gate.evaluate_gate(
+        base, bad, max_output_tps_cv_pct=10.0, min_stability_slo_attainment=0.95,
+    )
+    assert res["passed"] is False
+    failed = {f["metric"] for f in res["failures"]}
+    assert {"output_tps_drift_pct", "ttft_p95_drift_pct", "output_tps_cv_pct",
+            "stability_max_error_rate", "stability_slo_attainment_min"} <= failed
+    md = gate.render_markdown(res)
+    assert "Result: FAIL" in md and "stability min SLO attainment" in md
 
 
 def test_arrival_offsets_constant_and_poisson():
@@ -356,7 +504,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.4"
+        assert data["schema_version"] == "2.5"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -599,7 +747,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.4"
+        assert data["schema_version"] == "2.5"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -655,7 +803,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.4"
+        assert data["schema_version"] == "2.5"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -701,6 +849,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
             [sys.executable, str(ROOT / "bench.py"),
              "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
              "--concurrency", "2", "--soak-seconds", "0.4", "--bucket-seconds", "0.1",
+             "--metrics-url", f"http://127.0.0.1:{port}/metrics", "--metrics-interval", "0.1",
              "--input-tokens", "64", "--output-tokens", "16", "--warmup", "0",
              "--slo-ttft-ms", "1000", "--slo-tpot-ms", "20",
              "--tag", "mock_soak_tp1_cache_on", "--out", str(out)],
@@ -708,10 +857,12 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.4"
+        assert data["schema_version"] == "2.5"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
+        assert data["metrics_url"] == f"http://127.0.0.1:{port}/metrics"
+        assert data["metrics_interval"] == 0.1
         assert len(data["levels"]) == 1
         level = data["levels"][0]
         assert level["soak"] is True and level["duration_s"] == 0.4
@@ -725,6 +876,14 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         for b in level["series"]:
             if b["n"] > 0:
                 assert b["ttft_p95_ms"] is not None and b["output_tps"] >= 0
+        sm = level["server_metrics"]
+        assert sm["enabled"] is True and sm["samples"] >= 2
+        assert sm["counters"]["request_success"] == level["ok"]
+        assert sm["counters"]["prompt_tokens"] > 0
+        assert sm["counters"]["generation_tokens"] == level["ok"] * 16
+        assert sm["rates"]["generation_tokens_per_s"] > 0
+        assert sm["prefix_cache_hit_rate"] == 0.0
+        assert sm["gauges"]["kv_cache_usage_perc"]["max"] == 0.25
 
         report_path = tmp_path / "report.md"
         proc2 = subprocess.run(
@@ -736,9 +895,12 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         report = report_path.read_text(encoding="utf-8")
         assert "## 6. Time-series stability (soak)" in report
         assert "### Time series: mock_soak_tp1_cache_on c=2" in report
+        assert "## 7. Server metrics (vLLM Prometheus)" in report
         summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
         assert summary["runs"][0]["soak_seconds"] == 0.4
         assert summary["runs"][0]["time_series"][0]["stability"]["total_buckets"] >= 2
+        assert summary["runs"][0]["server_metrics"][0]["samples"] >= 2
+        assert summary["runs"][0]["server_metrics"][0]["counters"]["request_success"] == level["ok"]
     finally:
         server.terminate()
         try:
