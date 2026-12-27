@@ -80,7 +80,7 @@ def _open_level(rate: float, tps: float, ttft: float, n: int = 8, fail: int = 0,
 def _fake_open_run(tag: str, levels: list[dict]) -> dict:
     d = _fake_run(tag, levels)
     d.update({
-        "schema_version": "2.2", "load_mode": "open", "num_prompts": None,
+        "schema_version": "2.3", "load_mode": "open", "num_prompts": None,
         "request_rates": [float(lv["request_rate_rps"]) for lv in levels],
         "duration_s": 2.0, "arrival_process": "constant",
     })
@@ -126,6 +126,55 @@ def test_parse_request_rates():
     for bad in ("", "0", "-1", "abc", "nan", "inf"):
         with pytest.raises(argparse.ArgumentTypeError):
             bench.parse_request_rates(bad)
+
+
+def test_load_prompt_file_and_request_selection(tmp_path):
+    path = tmp_path / "workload.jsonl"
+    records = [
+        {"id": "p1", "prompt": "hello world"},
+        {"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "question"}], "max_tokens": 7},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    loaded, meta = bench.load_prompt_file(path)
+    assert len(loaded) == 2
+    assert meta["records"] == 2 and meta["multi_turn_records"] == 1
+    assert meta["max_tokens_overrides"] == 1 and len(meta["sha256"]) == 64
+    assert loaded[0]["messages"] == [{"role": "user", "content": "hello world"}]
+    assert loaded[1]["messages"][0]["role"] == "system"
+
+    ns = argparse.Namespace(prompt_records=loaded, output_tokens=32)
+    prompt0, messages0, mt0 = bench.request_for_index(ns, 0)
+    assert prompt0 is None and messages0 == loaded[0]["messages"] and mt0 == 32
+    _, messages1, mt1 = bench.request_for_index(ns, 1)
+    assert messages1[0]["content"] == "be brief" and mt1 == 7
+    _, messages2, _ = bench.request_for_index(ns, 2)
+    assert messages2 == loaded[0]["messages"]  # cycles through records
+
+    for bad_line in ("not json", '{"prompt": ""}', '{"messages": []}', '{"messages": [{"role": "user"}]}',
+                     '{"prompt": "ok", "max_tokens": 0}'):
+        bad = tmp_path / "bad.jsonl"
+        bad.write_text(bad_line + "\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            bench.load_prompt_file(bad)
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("\n\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        bench.load_prompt_file(empty)
+    with pytest.raises(ValueError):
+        bench.load_prompt_file(tmp_path / "missing.jsonl")
+
+
+def test_report_dataset_replay_metadata():
+    run = _fake_run("replay_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    run.update({
+        "schema_version": "2.3", "prompt_mode": "dataset",
+        "prompt_file": {"type": "jsonl", "name": "w.jsonl", "sha256": "0" * 64,
+                        "records": 4, "multi_turn_records": 2, "max_tokens_overrides": 2},
+    })
+    report, summary = analyze.build_report([run])
+    assert "dataset(4 rec, 2 multi-turn)" in report
+    assert summary["runs"][0]["prompt_file"]["records"] == 4
+    assert summary["runs"][0]["prompt_mode"] == "dataset"
 
 
 def test_arrival_offsets_constant_and_poisson():
@@ -225,7 +274,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.2"
+        assert data["schema_version"] == "2.3"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -467,7 +516,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.2"
+        assert data["schema_version"] == "2.3"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -492,6 +541,58 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         assert "Mock data detected" in report
         summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
         assert summary["runs"][0]["tag"] == "mock_tp1_cache_on"
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
+def test_end_to_end_mock_dataset_replay(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "0"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "replay.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--prompt-file", str(ROOT / "examples" / "replay_sample.jsonl"),
+             "--concurrency", "1", "--num-prompts", "4", "--output-tokens", "16",
+             "--warmup", "0", "--tag", "replay_tp1_cache_off", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.3"
+        assert data["prompt_mode"] == "dataset"
+        pf = data["prompt_file"]
+        assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
+        assert pf["records"] == 4 and pf["multi_turn_records"] == 2 and pf["max_tokens_overrides"] == 2
+        assert len(pf["sha256"]) == 64
+        level = data["levels"][0]
+        assert level["ok"] == 4 and level["fail"] == 0
+        # record max_tokens: default 16, override 24, default 16, override 32 -> mean 22.0
+        assert level["avg_output_tokens"] == 22.0
+        assert level["avg_prompt_tokens_server"] > 0
+
+        report_path = tmp_path / "report.md"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+             "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        report = report_path.read_text(encoding="utf-8")
+        assert "dataset(4 rec, 2 multi-turn)" in report
     finally:
         server.terminate()
         try:
