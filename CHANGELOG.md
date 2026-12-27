@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.11.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 工具执行耗时模拟：JSONL 记录级可选 `tool_delays`（对象：工具名 → 非负毫秒数，必须与 `tools` 同用，否则带行号报错）；新增 `--tool-delay-ms` 默认延迟（默认 0，>=0 校验）；`prompt_file` 元数据新增 `tool_delay_records`，顶层输出新增 `tool_delay_ms`。仅当本轮返回 `tool_calls` 且还要继续下一轮时按配置 sleep：同一 assistant 消息内的并行调用取最大延迟，命中 `tool_delays` 优先，否则用 `--tool-delay-ms`；到轮数上限或 `--max-tool-rounds 1` 不等待。新增 `_tool_round_wait_ms` 计算单轮等待。
+- `bench.py` 请求级新增 `tool_wait_ms`（模拟工具耗时之和）、`model_latency_ms`（端到端减去工具耗时）与 `model_tpot_ms = (model_latency_ms − TTFT) / (tokens − 1)`；原有 `latency_ms` / `tpot_ms` 保持端到端口径（含工具等待）兼容旧结果。档位汇总新增 `avg_tool_wait_ms`、`avg_model_latency_ms`、`avg_model_tpot_ms`。schema 升至 `2.9`。
+- `analyze.py`：存在工具等待（`avg_tool_wait_ms > 0`）时运行汇总表追加 `tool wait @peak` 列（毫秒）；summary 顶层 run 增加 `tool_delay_ms`，`peak` 保留工具等待与模型耗时字段。
+- `examples/tool_loop_delay_sample.jsonl`（2 条带 `tool_delays` 的多轮工具回路示例：`get_weather` 80ms、`lookup_order` 30ms）；`run_all.sh` 新增 `TOOL_DELAY_MS`；Makefile 新增 `make mock-tool-delay`（PORT 18015）；CI 新增 tool-delay tool-loop mock 冒烟步骤（PORT 18006）。
+- 测试 48 项（Linux 48 passed）：新增 `tool_delays` 加载与非法值校验、`_tool_round_wait_ms` 并行取最大/默认回退/空调用、档位工具等待与模型耗时汇总、报告 `tool wait @peak` 列与 `tool_delay_ms` 元数据，以及 tool-delay mock 端到端（schema 2.9、`avg_rounds=2.0`、`avg_tool_wait_ms=55.0`、`avg_model_latency_ms > 0`、报告列与 summary 校验）。
+
 ## v0.10.0 — 2026-12-27
 
 ### Added
