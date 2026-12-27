@@ -12,7 +12,7 @@
 
 - **CUDA Graph 不能省**：vLLM 默认 CUDA Graph 峰值 **254.9 output tok/s**，`--enforce-eager` 只有 **45.5 tok/s**（约 1/5），eager 只适合排障。
 - **Prefix caching 主要改善并发 TTFT**：267-token 共享前缀下，c=2 的 TTFT p95 从 **122.8 ms → 87.1 ms（-29.1%）**；峰值吞吐 571.0 vs 582.2 tok/s 的 -1.9% 属于短测试波动。
-- **Prompt 不共享前缀时，缓存收益消失（varied 对照）**：每个请求使用不同 prompt 时，cache on vs off 的 TTFT p95 为 c=1 -0.5%、c=2 +36.2%、c=4 -2.7%，没有一致收益；峰值 output tok/s 442.5 vs 483.2（-8.4%，短测试与缓存查表开销波动）。这验证了缓存收益来自共享前缀，而不是开启缓存本身就能加速。结果：`results\local_tp1_cache_varied\`。
+- **Prompt 不共享前缀时，缓存收益消失（varied 对照）**：每个请求使用不同 prompt 时，cache on vs off 的 TTFT p95 为 c=1 -0.5%、c=2 +36.2%、c=4 -2.7%，没有一致收益；峰值 output tok/s 442.5 vs 483.2（-8.4%，短测试与缓存查表开销波动）。这验证了缓存收益来自共享前缀，而不是开启缓存本身就能加速。结果：`results\\local_tp1_cache_varied\\`。
 - **跨引擎不要直接比聚合 tok/s**：同一 instruct prompt 下，vLLM 峰值 571.0 tok/s @c=4（单流 142.8 tok/s）、TTFT p95 78.6 ms；Ollama 峰值 274.2 tok/s @c=2（单流 137.1 tok/s）、TTFT p95 121.6 ms。但 Ollama 受 EOS 影响平均只输出 23 token，vLLM 输出满 64 token。
 - **适用场景**：推理服务部署验收、引擎/参数 A/B、上线前容量与并发规划、真实/多轮流量回放、改配置后的回归对比。
 - **不适用场景**：安全攻击/压垮服务、模型回答质量评测、embeddings/rerank、tool/function calling 与带外部工具的多轮 Agent 编排。
