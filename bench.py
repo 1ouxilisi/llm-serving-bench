@@ -38,8 +38,9 @@ Notes:
     back when --max-tool-rounds > 1, turning the request into a multi-round tool loop
     (assistant tool_calls -> role=tool message -> final answer); optional "tool_delays"
     (tool name -> milliseconds) plus --tool-delay-ms simulate tool execution time between
-    rounds (parallel calls in one assistant turn take the max delay). Requests cycle
-    through the file in order.
+    rounds (parallel calls in one assistant turn take the max delay, or the sum with
+    --tool-exec-mode sequential); --tool-delay-jitter-ms adds deterministic per-request
+    uniform jitter around each configured delay. Requests cycle through the file in order.
   * --metrics-url optionally scrapes a Prometheus endpoint (e.g. vLLM /metrics)
     before, during and after each level to report server-side token rates,
     prefix-cache hit rate, queue depth and KV-cache usage.
@@ -63,7 +64,8 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.9"
+SCHEMA_VERSION = "2.10"
+TOOL_EXEC_MODES = ("parallel", "sequential")
 DEFAULT_TOOL_RESULT = '{"ok":true}'
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
@@ -465,24 +467,43 @@ def _tool_round_wait_ms(
     tool_calls: dict[int, dict[str, Any]],
     tool_delays: dict[str, float] | None,
     default_delay_ms: float,
+    *,
+    jitter_ms: float = 0.0,
+    rng: random.Random | None = None,
+    exec_mode: str = "parallel",
 ) -> float:
     """Return the simulated wait for one assistant turn's tool calls.
 
-    Calls in the same assistant message are treated as executed in parallel, so
-    the round waits for the slowest call. Unknown tools fall back to
-    ``default_delay_ms``; explicit record delays override the CLI default.
+    ``exec_mode="parallel"`` (default) treats calls in one assistant message as
+    executed concurrently and waits for the slowest call; ``"sequential"`` waits
+    for the sum of all calls. Unknown tools fall back to ``default_delay_ms``;
+    explicit record delays override the CLI default. When ``jitter_ms > 0`` each
+    call delay is perturbed by uniform ``[-jitter_ms, +jitter_ms]`` (clipped at
+    0) drawn from ``rng`` so results stay reproducible with a fixed seed.
     """
+    if exec_mode not in TOOL_EXEC_MODES:
+        raise ValueError(f"unknown tool exec mode: {exec_mode}")
     delays_map = tool_delays if isinstance(tool_delays, dict) else {}
     default_delay = max(0.0, float(default_delay_ms or 0.0))
+    jitter = max(0.0, float(jitter_ms or 0.0))
+    if jitter > 0 and rng is None:
+        rng = random.Random(0)
     round_delays: list[float] = []
     for call in tool_calls.values():
         call_name = (call or {}).get("name") or "tool"
         raw_delay = delays_map.get(call_name)
         if isinstance(raw_delay, (int, float)) and not isinstance(raw_delay, bool):
-            round_delays.append(max(0.0, float(raw_delay)))
+            base = max(0.0, float(raw_delay))
         else:
-            round_delays.append(default_delay)
-    return max(round_delays) if round_delays else 0.0
+            base = default_delay
+        if jitter > 0 and rng is not None:
+            base = max(0.0, base + rng.uniform(-jitter, jitter))
+        round_delays.append(base)
+    if not round_delays:
+        return 0.0
+    if exec_mode == "sequential":
+        return float(sum(round_delays))
+    return float(max(round_delays))
 
 
 async def one_request(
@@ -500,6 +521,10 @@ async def one_request(
     tool_results: dict[str, str] | None = None,
     tool_delays: dict[str, float] | None = None,
     tool_delay_ms: float = 0.0,
+    tool_delay_jitter_ms: float = 0.0,
+    tool_exec_mode: str = "parallel",
+    seed: int = 1234,
+    request_index: int = 0,
     max_tool_rounds: int = 1,
 ) -> dict[str, Any]:
     """Run one prompt, optionally following a multi-round tool-calling loop.
@@ -512,14 +537,18 @@ async def one_request(
     ``tokens`` sums completion tokens across rounds and ``rounds`` counts HTTP
     requests sent. Between rounds, each tool call sleeps for its configured delay
     (record-level ``tool_delays[name]`` else ``tool_delay_ms``); parallel calls in
-    one assistant turn take the max delay. ``tool_wait_ms`` accumulates those
-    simulated tool waits and ``model_latency_ms`` / ``model_tpot_ms`` exclude them.
+    one assistant turn take the max delay, or the sum under
+    ``tool_exec_mode="sequential"``. ``tool_delay_jitter_ms`` perturbs every call
+    delay by uniform ``+/- jitter`` clipped at 0, using a per-request RNG seeded
+    from ``seed`` and ``request_index`` so re-runs reproduce identical waits.
+    ``tool_wait_ms`` accumulates those simulated tool waits and
+    ``model_latency_ms`` / ``model_tpot_ms`` exclude them.
     """
     url = chat_completions_url(base_url)
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.9"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.10"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -527,6 +556,8 @@ async def one_request(
     results_map = tool_results if isinstance(tool_results, dict) else {}
     delays_map = tool_delays if isinstance(tool_delays, dict) else {}
     default_delay_ms = max(0.0, float(tool_delay_ms or 0.0))
+    jitter_ms = max(0.0, float(tool_delay_jitter_ms or 0.0))
+    jitter_rng = random.Random(int(seed) * 1_000_003 + int(request_index) * 7919 + 17)
     t0 = time.perf_counter()
     ttft_ms: float | None = None
     total_tokens = 0
@@ -573,7 +604,14 @@ async def one_request(
         total_tool_calls += len(tool_acc)
         if not tool_acc or round_idx >= max_rounds:
             break
-        round_wait_ms = _tool_round_wait_ms(tool_acc, delays_map, default_delay_ms)
+        round_wait_ms = _tool_round_wait_ms(
+            tool_acc,
+            delays_map,
+            default_delay_ms,
+            jitter_ms=jitter_ms,
+            rng=jitter_rng if jitter_ms > 0 else None,
+            exec_mode=tool_exec_mode,
+        )
         if round_wait_ms > 0:
             await asyncio.sleep(round_wait_ms / 1000.0)
             tool_wait_ms += round_wait_ms
@@ -1234,6 +1272,10 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
                     tool_results=spec["tool_results"],
                     tool_delays=spec.get("tool_delays"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
+                    tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
+                    tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
+                    seed=getattr(args, "seed", 1234),
+                    request_index=i,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
                 )
                 r["started_s"] = round(start_rel, 4)
@@ -1298,6 +1340,10 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
                     tool_results=spec["tool_results"],
                     tool_delays=spec.get("tool_delays"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
+                    tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
+                    tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
+                    seed=getattr(args, "seed", 1234),
+                    request_index=i,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
                 )
                 r["started_s"] = round(start_rel, 4)
@@ -1383,6 +1429,10 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
                     tool_results=spec["tool_results"],
                     tool_delays=spec.get("tool_delays"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
+                    tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
+                    tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
+                    seed=getattr(args, "seed", 1234),
+                    request_index=i,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
                 )
                 r["started_s"] = round(start_rel, 4)
@@ -1524,6 +1574,10 @@ async def run(args: argparse.Namespace) -> int:
                     tool_results=warm_tool_results,
                     tool_delays=warm_tool_delays,
                     tool_delay_ms=0.0,
+                    tool_delay_jitter_ms=0.0,
+                    tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
+                    seed=getattr(args, "seed", 1234),
+                    request_index=0,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
                 )
 
@@ -1538,6 +1592,8 @@ async def run(args: argparse.Namespace) -> int:
         "prompt_file": prompt_meta,
         "max_tool_rounds": int(getattr(args, "max_tool_rounds", 1)),
         "tool_delay_ms": float(getattr(args, "tool_delay_ms", 0.0) or 0.0) or None,
+        "tool_delay_jitter_ms": float(getattr(args, "tool_delay_jitter_ms", 0.0) or 0.0) or None,
+        "tool_exec_mode": getattr(args, "tool_exec_mode", "parallel"),
         "input_tokens_approx": args.input_tokens,
         "output_tokens": args.output_tokens,
         "num_prompts": args.num_prompts if load_mode == "closed" and soak_seconds <= 0 else None,
@@ -1641,6 +1697,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="max chat-completion rounds per prompt when the server returns tool_calls; >1 feeds canned tool results back and continues (default 1: single request)")
     ap.add_argument("--tool-delay-ms", type=float, default=0.0,
                     help="simulated tool execution delay in ms between tool-loop rounds when record has no tool_delays entry (default 0)")
+    ap.add_argument("--tool-delay-jitter-ms", type=float, default=0.0,
+                    help="uniform per-call jitter (+/- ms) applied to simulated tool delays, clipped at 0 and deterministic per request from --seed (default 0)")
+    ap.add_argument("--tool-exec-mode", choices=TOOL_EXEC_MODES, default="parallel",
+                    help="how multiple tool calls in one assistant turn are simulated: parallel=max delay (default), sequential=sum of delays")
     ap.add_argument("--slo-ttft-ms", type=float, default=0.0,
                     help="optional TTFT SLO in ms; 0 disables SLO/goodput reporting")
     ap.add_argument("--slo-tpot-ms", type=float, default=0.0,
@@ -1680,6 +1740,8 @@ def main() -> int:
         raise SystemExit("--max-tool-rounds must be >= 1")
     if args.tool_delay_ms < 0:
         raise SystemExit("--tool-delay-ms must be >= 0")
+    if args.tool_delay_jitter_ms < 0:
+        raise SystemExit("--tool-delay-jitter-ms must be >= 0")
     if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0:
         raise SystemExit("--slo-ttft-ms and --slo-tpot-ms must be >= 0 (0 disables)")
     args.prompt_records = None
