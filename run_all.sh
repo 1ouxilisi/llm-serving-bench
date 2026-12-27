@@ -16,6 +16,8 @@
 #   TOOL_DELAY_MS=0  (simulated tool execution delay in ms between tool-loop rounds; record tool_delays overrides)
 #   TOOL_DELAY_JITTER_MS=0  (uniform +/- ms jitter around each simulated tool delay, deterministic per request from SEED)
 #   TOOL_EXEC_MODE=parallel|sequential  (multiple tool calls in one assistant turn: max delay or sum of delays)
+#   MAX_RETRIES=0  RETRY_BACKOFF_MS=100  RETRY_BACKOFF_MAX_MS=2000  (optional transient-failure retries per HTTP round)
+#   MOCK_FAIL_COUNT=0  MOCK_FAIL_STATUS=429  (mock mode only: inject HTTP errors for the first N chat requests)
 #   LOAD_MODE=closed|open  REQUEST_RATES="2,4,8"  DURATION=5  ARRIVAL_PROCESS=constant|poisson
 #   SOAK_SECONDS=0  (closed mode: if > 0, run each concurrency level for this many seconds instead of NUM_PROMPTS)
 #   BUCKET_SECONDS=0  (if > 0, emit per-bucket series + stability stats; works in closed and open modes)
@@ -40,6 +42,8 @@ PROMPT_MODE="${PROMPT_MODE:-shared}"
 CONTINUE_ON_ERROR="${CONTINUE_ON_ERROR:-0}"
 MOCK_PREFILL_MS="${MOCK_PREFILL_MS:-30}"
 MOCK_TOKEN_MS="${MOCK_TOKEN_MS:-2}"
+MOCK_FAIL_COUNT="${MOCK_FAIL_COUNT:-0}"
+MOCK_FAIL_STATUS="${MOCK_FAIL_STATUS:-429}"
 SLO_TTFT_MS="${SLO_TTFT_MS:-0}"
 SLO_TPOT_MS="${SLO_TPOT_MS:-0}"
 LOAD_MODE="${LOAD_MODE:-closed}"
@@ -52,6 +56,9 @@ TOOL_DELAY_MS="${TOOL_DELAY_MS:-0}"
 TOOL_DELAY_JITTER_MS="${TOOL_DELAY_JITTER_MS:-0}"
 TOOL_EXEC_MODE="${TOOL_EXEC_MODE:-parallel}"
 SEED="${SEED:-1234}"
+MAX_RETRIES="${MAX_RETRIES:-0}"
+RETRY_BACKOFF_MS="${RETRY_BACKOFF_MS:-100}"
+RETRY_BACKOFF_MAX_MS="${RETRY_BACKOFF_MAX_MS:-2000}"
 SOAK_SECONDS="${SOAK_SECONDS:-0}"
 BUCKET_SECONDS="${BUCKET_SECONDS:-0}"
 METRICS_URL="${METRICS_URL:-}"
@@ -120,6 +127,7 @@ if [[ "$MODE" == "mock" ]]; then
   echo "=== mock mode: starting tools/mock_server.py on ${HOST}:${PORT} ==="
   MOCK_LOG="${RESULTS_DIR}/mock_server.log"
   MOCK_PREFILL_MS="$MOCK_PREFILL_MS" MOCK_TOKEN_MS="$MOCK_TOKEN_MS" \
+    MOCK_FAIL_COUNT="$MOCK_FAIL_COUNT" MOCK_FAIL_STATUS="$MOCK_FAIL_STATUS" \
     python3 -m uvicorn tools.mock_server:app --host "$HOST" --port "$PORT" --log-level warning \
     >"$MOCK_LOG" 2>&1 &
   MOCK_PID=$!
@@ -178,6 +186,9 @@ for tp in $TPS; do
     fi
     if [[ "$TOOL_EXEC_MODE" != "parallel" ]]; then
       bench_args+=(--tool-exec-mode "$TOOL_EXEC_MODE")
+    fi
+    if [[ "$MAX_RETRIES" != "0" ]]; then
+      bench_args+=(--max-retries "$MAX_RETRIES" --retry-backoff-ms "$RETRY_BACKOFF_MS" --retry-backoff-max-ms "$RETRY_BACKOFF_MAX_MS")
     fi
     if [[ "$BUCKET_SECONDS" != "0" ]]; then
       bench_args+=(--bucket-seconds "$BUCKET_SECONDS")

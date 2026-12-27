@@ -136,6 +136,11 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
     has_tool_calls = any(int(peak_level(r).get("tool_call_requests", 0) or 0) > 0 for r in runs)
     has_tool_loop = any(float(peak_level(r).get("avg_rounds", 1) or 1) > 1 for r in runs)
     has_tool_wait = any(float(peak_level(r).get("avg_tool_wait_ms", 0) or 0) > 0 for r in runs)
+    has_retries = any(
+        any(int(lv.get("total_retries", 0) or 0) > 0 or int(lv.get("retried_requests", 0) or 0) > 0
+            for lv in r.get("levels", []))
+        for r in runs
+    )
     header = "| tag | model | prompt mode/style | peak output tok/s | tok/s/stream @peak | avg out tok @peak | peak at | TTFT p95 @peak | TPOT p50 @peak | error rate @peak |"
     divider = "|---|---|---|---|---|---|---|---|---|---|"
     if has_slo:
@@ -149,6 +154,9 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         divider += "---|"
     if has_tool_wait:
         header += " tool wait @peak |"
+        divider += "---|"
+    if has_retries:
+        header += " retries @peak |"
         divider += "---|"
     lines.extend(["## 1. Run summary", "", header, divider])
     run_summaries = []
@@ -178,12 +186,20 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "metrics_url": r.get("metrics_url"),
             "metrics_interval": r.get("metrics_interval"),
             "max_tool_rounds": r.get("max_tool_rounds"),
+            "max_retries": r.get("max_retries"),
+            "retry_backoff_ms": r.get("retry_backoff_ms"),
+            "retry_backoff_max_ms": r.get("retry_backoff_max_ms"),
             "tool_delay_ms": r.get("tool_delay_ms"),
             "tool_delay_jitter_ms": r.get("tool_delay_jitter_ms"),
             "tool_exec_mode": r.get("tool_exec_mode"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
             "peak": peak,
+            "error_breakdown": [
+                {"level": level_label(level_key(lv)), "error_kinds": lv.get("error_kinds")}
+                for lv in r.get("levels", [])
+                if lv.get("error_kinds")
+            ],
         }
         run_summaries.append(summary)
         err = peak.get("error_rate")
@@ -231,8 +247,31 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             wait_val = peak.get("avg_tool_wait_ms")
             wait_txt = f"{float(wait_val):.1f} ms" if isinstance(wait_val, (int, float)) else "n/a"
             row += f" {wait_txt} |"
+        if has_retries:
+            retried_req = int(peak.get("retried_requests", 0) or 0)
+            retry_total = int(peak.get("total_retries", 0) or 0)
+            row += f" {retried_req} req / {retry_total} retry |"
         lines.append(row)
     lines.append("")
+    notes: list[str] = []
+    for r in runs:
+        tag = str(r.get("tag", "-"))
+        for key, lv in sorted(level_map(r).items(), key=lambda kv: level_sort_key(kv[0])):
+            ek = lv.get("error_kinds") or {}
+            if ek:
+                detail = ", ".join(f"{name}={int(count)}" for name, count in sorted(ek.items()))
+                notes.append(f"- Failure kinds ({tag} {level_label(key)}): {detail}")
+        max_retries = r.get("max_retries")
+        if isinstance(max_retries, int) and max_retries > 0:
+            base = r.get("retry_backoff_ms")
+            cap = r.get("retry_backoff_max_ms")
+            notes.append(
+                f"- Retry policy ({tag}): max_retries={max_retries}, "
+                f"backoff={base}–{cap} ms (exponential, capped)"
+            )
+    if notes:
+        lines.extend(notes)
+        lines.append("")
 
     # 2. TP scaling
     parsed = [(r, parse_tag(str(r.get("tag", "")))) for r in runs]

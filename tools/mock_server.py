@@ -15,6 +15,8 @@ Then:
 Env:
   MOCK_PREFILL_MS=50   simulated time-to-first-token per request
   MOCK_TOKEN_MS=4      simulated inter-token delay
+  MOCK_FAIL_COUNT=0    return an HTTP error for the first N chat requests
+  MOCK_FAIL_STATUS=429 status code used for injected transient failures
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
-app = FastAPI(title="llm-serving-bench mock server", version="2.2")
+app = FastAPI(title="llm-serving-bench mock server", version="2.3")
 
 _METRICS: dict[str, int] = {
     "prompt_tokens": 0,
@@ -37,6 +39,8 @@ _METRICS: dict[str, int] = {
     "cache_queries": 0,
 }
 _IN_FLIGHT = 0
+_FAIL_REMAINING = max(0, int(os.getenv("MOCK_FAIL_COUNT", "0") or 0))
+_FAIL_STATUS = int(os.getenv("MOCK_FAIL_STATUS", "429") or 429)
 
 
 def _prefill_s() -> float:
@@ -101,10 +105,19 @@ def _tool_name(tools: list[Any]) -> str:
 
 @app.post("/v1/chat/completions")
 async def chat(req: Request):
+    global _FAIL_REMAINING
     try:
         body: dict[str, Any] = await req.json()
     except Exception:
         return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+
+    if _FAIL_REMAINING > 0:
+        _FAIL_REMAINING -= 1
+        status = _FAIL_STATUS if 400 <= _FAIL_STATUS <= 599 else 500
+        return JSONResponse(
+            {"error": {"message": "mock injected transient failure", "type": "mock_error"}},
+            status_code=status,
+        )
 
     messages = body.get("messages") or []
     prompt_text = " ".join(str(m.get("content", "")) for m in messages if isinstance(m, dict))

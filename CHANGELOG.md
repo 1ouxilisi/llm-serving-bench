@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.13.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 瞬态失败重试：新增 `--max-retries N`（默认 0，>=0 校验）、`--retry-backoff-ms`（默认 100）、`--retry-backoff-max-ms`（默认 2000，且 >= base）。仅当 HTTP 轮次在尚未收到任何 token 前失败且可重试时重试：HTTP 408/429/500/502/503/504 或连接/传输异常；HTTP 4xx（非 408/429）、无 token 流、已流出 token 后的断流不重试，避免重复执行或掩盖协议错误。退避为指数 `min(max, base × 2^(k-1))`，多轮工具回路按每轮分别重试。
+- `bench.py` 失败分类与重试计数：`_failure_kind_for_status` 输出 `http_429`/`http_timeout`/`http_5xx`/`http_4xx`/`http_other`，`_classify_stream_exception` 输出 `timeout`/`connect`/`stream`/`transport`/`other`，无 token 流为 `no_tokens`。每个请求新增 `attempts`/`retries`；档位汇总新增 `error_kinds`、`retried_requests`、`total_retries`、`retry_rate`、`avg_retries`。顶层新增 `max_retries`/`retry_backoff_ms`/`retry_backoff_max_ms`；schema 升至 `2.11`，User-Agent 升至 `llm-serving-bench/2.11`。
+- `analyze.py`：有重试活动时运行汇总表追加 `retries @peak` 列（如 `1 req / 2 retry`），表后输出 `Failure kinds (...)` 与 `Retry policy (...)`；summary runs 保留 `max_retries`/`retry_backoff_ms`/`retry_backoff_max_ms` 与 `error_breakdown`。
+- `tools/mock_server.py`（v2.3）支持 `MOCK_FAIL_COUNT` / `MOCK_FAIL_STATUS`，对前 N 个聊天请求注入指定 HTTP 错误；`run_all.sh` 增加 `MAX_RETRIES`/`RETRY_BACKOFF_MS`/`RETRY_BACKOFF_MAX_MS` 与 mock 故障注入透传；Makefile 新增 `make mock-retry`（PORT 18017）；CI 新增 transient-failure retry mock 冒烟步骤（PORT 18008，2 次 429 后恢复）。
+- 测试增至 55 项（Linux 55 passed）：新增失败分类与指数退避辅助、档位失败分类/重试汇总、报告 `retries @peak` 与失败分类/重试策略说明、`one_request` 通过/非重试/耗尽三条路径（monkeypatch `_stream_round`），以及 mock 429 重试恢复与 503 重试耗尽端到端（schema 2.11、`error_kinds`、`total_retries`）。
+
 ## v0.12.0 — 2026-12-27
 
 ### Added

@@ -6,6 +6,7 @@ Run: python3 -m pytest -q tests
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import random
@@ -770,7 +771,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.10"
+        assert data["schema_version"] == "2.11"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -818,6 +819,117 @@ def test_summarize_level_handles_failures():
     assert s["ttft_p95_ms"] == 200.0
     assert s["avg_prompt_tokens_server"] == 128.0
     assert s["slo_attainment"] is None and s["goodput_rps"] is None
+
+
+def test_failure_classification_and_retry_helpers():
+    assert bench._failure_kind_for_status(429) == "http_429"
+    assert bench._failure_kind_for_status(408) == "http_timeout"
+    assert bench._failure_kind_for_status(502) == "http_5xx"
+    assert bench._failure_kind_for_status(404) == "http_4xx"
+    assert bench._failure_kind_for_status(302) == "http_other"
+    assert bench._classify_stream_exception(asyncio.TimeoutError()) == "timeout"
+    assert bench._classify_stream_exception(bench.aiohttp.ClientPayloadError("x")) == "stream"
+    assert bench._classify_stream_exception(bench.aiohttp.ClientError("x")) == "transport"
+    assert bench._classify_stream_exception(RuntimeError("x")) == "other"
+    assert bench._retry_delay_ms(0, 100, 250) == 0.0
+    assert bench._retry_delay_ms(1, 100, 250) == 100.0
+    assert bench._retry_delay_ms(2, 100, 250) == 200.0
+    assert bench._retry_delay_ms(3, 100, 250) == 250.0
+    assert bench._retry_delay_ms(1, 0, 250) == 0.0
+
+
+def test_summarize_level_error_kinds_and_retries():
+    results = [
+        {"ok": False, "err": "HTTP 429", "error_kind": "http_429", "retries": 2, "latency_ms": 10.0},
+        {"ok": True, "ttft_ms": 1.0, "tpot_ms": 1.0, "latency_ms": 2.0, "tokens": 1, "retries": 1},
+        {"ok": True, "ttft_ms": 1.0, "tpot_ms": 1.0, "latency_ms": 2.0, "tokens": 1, "retries": 0},
+        {"ok": False, "err": "HTTP 500", "error_kind": "http_5xx", "retries": 0, "latency_ms": 5.0},
+    ]
+    s = bench.summarize_level(2, results, 1.0, 8)
+    assert s["error_kinds"] == {"http_429": 1, "http_5xx": 1}
+    assert s["retried_requests"] == 2
+    assert s["total_retries"] == 3
+    assert s["retry_rate"] == 0.5
+    assert s["avg_retries"] == 0.75
+    legacy = bench.summarize_level(1, [{"ok": False, "err": "boom", "latency_ms": 1.0}], 1.0, 8)
+    assert legacy["error_kinds"] == {"other": 1}
+    assert legacy["retried_requests"] == 0 and legacy["total_retries"] == 0
+
+
+def test_report_retry_column_and_failure_breakdown():
+    lv = _level(1, 100.0, 200.0, n=4, fail=1)
+    lv.update({
+        "error_kinds": {"http_429": 1},
+        "retried_requests": 1,
+        "total_retries": 2,
+        "retry_rate": 0.25,
+        "avg_retries": 0.5,
+    })
+    run = _fake_run("tp1_cache_on", [lv])
+    run.update({"max_retries": 2, "retry_backoff_ms": 100.0, "retry_backoff_max_ms": 2000.0})
+    report, summary = analyze.build_report([run])
+    assert "retries @peak" in report
+    assert "1 req / 2 retry" in report
+    assert "Failure kinds (tp1_cache_on c=1): http_429=1" in report
+    assert "Retry policy (tp1_cache_on): max_retries=2" in report
+    row = summary["runs"][0]
+    assert row["max_retries"] == 2 and row["retry_backoff_ms"] == 100.0
+    assert row["error_breakdown"] == [{"level": "c=1", "error_kinds": {"http_429": 1}}]
+
+
+def test_one_request_retry_loop_with_fake_stream(monkeypatch):
+    calls: list[int] = []
+
+    async def fake_stream(session, url, payload, headers, timeout_s, t0, round_idx):
+        calls.append(round_idx)
+        if len(calls) == 1:
+            return {"ok": False, "err": "HTTP 429", "error_kind": "http_429",
+                    "retryable": True, "latency_ms": 5.0}
+        if len(calls) == 2:
+            return {"ok": False, "err": "HTTP 503", "error_kind": "http_5xx",
+                    "retryable": True, "latency_ms": 6.0}
+        return {"ok": True, "ttft_ms": 12.0, "chunks": 2, "usage_tokens": 2,
+                "usage_prompt_tokens": 4, "content": "hi", "tool_calls": {},
+                "finish_reason": "stop"}
+
+    monkeypatch.setattr(bench, "_stream_round", fake_stream)
+    res = asyncio.run(bench.one_request(
+        None, "http://example", "m", "hi", 4, 5.0,
+        max_retries=2, retry_backoff_ms=0, retry_backoff_max_ms=0,
+    ))
+    assert res["ok"] is True
+    assert res["attempts"] == 3 and res["retries"] == 2 and res["rounds"] == 1
+    assert calls == [1, 1, 1]
+
+    calls.clear()
+
+    async def fake_400(session, url, payload, headers, timeout_s, t0, round_idx):
+        calls.append(round_idx)
+        return {"ok": False, "err": "HTTP 400", "error_kind": "http_4xx",
+                "retryable": False, "latency_ms": 3.0}
+
+    monkeypatch.setattr(bench, "_stream_round", fake_400)
+    res = asyncio.run(bench.one_request(
+        None, "http://example", "m", "hi", 4, 5.0,
+        max_retries=3, retry_backoff_ms=0, retry_backoff_max_ms=0,
+    ))
+    assert res["ok"] is False and res["error_kind"] == "http_4xx"
+    assert res["attempts"] == 1 and res["retries"] == 0 and calls == [1]
+
+    calls.clear()
+
+    async def fake_503(session, url, payload, headers, timeout_s, t0, round_idx):
+        calls.append(round_idx)
+        return {"ok": False, "err": "HTTP 503", "error_kind": "http_5xx",
+                "retryable": True, "latency_ms": 3.0}
+
+    monkeypatch.setattr(bench, "_stream_round", fake_503)
+    res = asyncio.run(bench.one_request(
+        None, "http://example", "m", "hi", 4, 5.0,
+        max_retries=1, retry_backoff_ms=0, retry_backoff_max_ms=0,
+    ))
+    assert res["ok"] is False and res["error_kind"] == "http_5xx"
+    assert res["attempts"] == 2 and res["retries"] == 1 and calls == [1, 1]
 
 
 def test_slo_attainment_and_goodput():
@@ -1013,7 +1125,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.10"
+        assert data["schema_version"] == "2.11"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -1069,7 +1181,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.10"
+        assert data["schema_version"] == "2.11"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -1123,7 +1235,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.10"
+        assert data["schema_version"] == "2.11"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
@@ -1209,7 +1321,7 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.10"
+        assert data["schema_version"] == "2.11"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "tool_replay_sample.jsonl"
@@ -1442,7 +1554,7 @@ def test_end_to_end_mock_tool_delay_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.10"
+        assert data["schema_version"] == "2.11"
         assert data["max_tool_rounds"] == 2 and data["tool_delay_ms"] == 10.0
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["tool_records"] == 2
@@ -1501,7 +1613,7 @@ def test_end_to_end_mock_tool_delay_jitter_sequential(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.10"
+        assert data["schema_version"] == "2.11"
         assert data["tool_delay_jitter_ms"] == 5.0
         assert data["tool_exec_mode"] == "sequential"
         assert data["tool_delay_ms"] is None
@@ -1548,7 +1660,7 @@ def test_end_to_end_mock_tool_loop_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.10"
+        assert data["schema_version"] == "2.11"
         assert data["max_tool_rounds"] == 3
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["multi_turn_records"] == 1
@@ -1578,6 +1690,101 @@ def test_end_to_end_mock_tool_loop_replay(tmp_path):
         assert summary["runs"][0]["max_tool_rounds"] == 3
         assert summary["runs"][0]["peak"]["avg_rounds"] == 2.0
         assert summary["runs"][0]["peak"]["tool_loop_requests"] == 4
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
+def test_end_to_end_mock_retry_transient_failure(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "0"
+    env["MOCK_FAIL_COUNT"] = "2"
+    env["MOCK_FAIL_STATUS"] = "429"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "retry.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--max-retries", "2", "--retry-backoff-ms", "1", "--retry-backoff-max-ms", "5",
+             "--concurrency", "1", "--num-prompts", "4", "--output-tokens", "8",
+             "--warmup", "0", "--tag", "mock_tp1_cache_on", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.11"
+        assert data["max_retries"] == 2
+        assert data["retry_backoff_ms"] == 1.0 and data["retry_backoff_max_ms"] == 5.0
+        level = data["levels"][0]
+        assert level["ok"] == 4 and level["fail"] == 0
+        assert level["error_kinds"] == {}
+        assert level["retried_requests"] == 1
+        assert level["total_retries"] == 2
+        assert level["retry_rate"] == 0.25 and level["avg_retries"] == 0.5
+
+        report_path = tmp_path / "report.md"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+             "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        report = report_path.read_text(encoding="utf-8")
+        assert "retries @peak" in report and "1 req / 2 retry" in report
+        assert "Retry policy (mock_tp1_cache_on): max_retries=2" in report
+        summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+        run = summary["runs"][0]
+        assert run["max_retries"] == 2 and run["retry_backoff_ms"] == 1.0
+        assert run["peak"]["total_retries"] == 2
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
+def test_end_to_end_mock_retry_exhausted_error_kinds(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "0"
+    env["MOCK_FAIL_COUNT"] = "100"
+    env["MOCK_FAIL_STATUS"] = "503"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "retry_fail.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--max-retries", "1", "--retry-backoff-ms", "1", "--retry-backoff-max-ms", "5",
+             "--concurrency", "1", "--num-prompts", "2", "--output-tokens", "8",
+             "--warmup", "0", "--tag", "mock_tp1_cache_on", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 1
+        data = json.loads(out.read_text(encoding="utf-8"))
+        level = data["levels"][0]
+        assert level["ok"] == 0 and level["fail"] == 2
+        assert level["error_kinds"] == {"http_5xx": 2}
+        assert level["retried_requests"] == 2 and level["total_retries"] == 2
+        assert all("HTTP 503" in e for e in level["errors_sample"])
     finally:
         server.terminate()
         try:

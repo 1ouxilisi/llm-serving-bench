@@ -44,6 +44,10 @@ Notes:
   * --metrics-url optionally scrapes a Prometheus endpoint (e.g. vLLM /metrics)
     before, during and after each level to report server-side token rates,
     prefix-cache hit rate, queue depth and KV-cache usage.
+  * --max-retries N optionally retries transient failures before any token is
+    streamed (HTTP 408/429/5xx or transport errors) with exponential backoff
+    (--retry-backoff-ms, capped by --retry-backoff-max-ms); failures are
+    classified into error_kinds and each request records attempts/retries.
 """
 from __future__ import annotations
 
@@ -64,8 +68,9 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.10"
+SCHEMA_VERSION = "2.11"
 TOOL_EXEC_MODES = ("parallel", "sequential")
+RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_TOOL_RESULT = '{"ok":true}'
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
@@ -374,6 +379,40 @@ def _merge_tool_call_delta(acc: dict[int, dict[str, Any]], delta: dict[str, Any]
             entry["arguments"] += args
 
 
+def _failure_kind_for_status(status: int) -> str:
+    """Classify a non-200 HTTP response for error breakdown statistics."""
+    if status == 429:
+        return "http_429"
+    if status == 408:
+        return "http_timeout"
+    if 500 <= status <= 599:
+        return "http_5xx"
+    if 400 <= status <= 499:
+        return "http_4xx"
+    return "http_other"
+
+
+def _classify_stream_exception(exc: BaseException) -> str:
+    """Map a client-side exception to a stable failure kind."""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, aiohttp.ClientConnectorError):
+        return "connect"
+    if isinstance(exc, aiohttp.ClientPayloadError):
+        return "stream"
+    if isinstance(exc, aiohttp.ClientError):
+        return "transport"
+    return "other"
+
+
+def _retry_delay_ms(attempt: int, base_ms: float, max_ms: float) -> float:
+    """Exponential backoff for retry number ``attempt`` (1-based), capped."""
+    if attempt < 1 or base_ms <= 0:
+        return 0.0
+    delay = float(base_ms) * (2 ** (attempt - 1))
+    return float(min(max(0.0, float(max_ms)), delay))
+
+
 async def _stream_round(
     session: aiohttp.ClientSession,
     url: str,
@@ -402,10 +441,14 @@ async def _stream_round(
         async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
             if resp.status != 200:
                 body = (await resp.text())[:300]
+                status = int(resp.status)
                 return {
                     "ok": False,
-                    "err": f"{prefix}HTTP {resp.status}: {body}",
+                    "err": f"{prefix}HTTP {status}: {body}",
                     "latency_ms": (time.perf_counter() - t0) * 1000.0,
+                    "error_kind": _failure_kind_for_status(status),
+                    "http_status": status,
+                    "retryable": status in RETRYABLE_STATUSES,
                 }
             async for raw in resp.content:
                 line = raw.decode("utf-8", "ignore").strip()
@@ -444,6 +487,8 @@ async def _stream_round(
                 "ok": False,
                 "err": f"{prefix}no content or tool calls streamed",
                 "latency_ms": (time.perf_counter() - t0) * 1000.0,
+                "error_kind": "no_tokens",
+                "retryable": False,
             }
         return {
             "ok": True,
@@ -460,6 +505,9 @@ async def _stream_round(
             "ok": False,
             "err": f"{prefix}{type(exc).__name__}: {exc}",
             "latency_ms": (time.perf_counter() - t0) * 1000.0,
+            "error_kind": _classify_stream_exception(exc),
+            # A stream that already produced a token cannot be replayed safely.
+            "retryable": ttft is None,
         }
 
 
@@ -526,6 +574,9 @@ async def one_request(
     seed: int = 1234,
     request_index: int = 0,
     max_tool_rounds: int = 1,
+    max_retries: int = 0,
+    retry_backoff_ms: float = 100.0,
+    retry_backoff_max_ms: float = 2000.0,
 ) -> dict[str, Any]:
     """Run one prompt, optionally following a multi-round tool-calling loop.
 
@@ -543,12 +594,18 @@ async def one_request(
     from ``seed`` and ``request_index`` so re-runs reproduce identical waits.
     ``tool_wait_ms`` accumulates those simulated tool waits and
     ``model_latency_ms`` / ``model_tpot_ms`` exclude them.
+
+    ``max_retries`` retries a failed HTTP round only when the failure happened
+    before any token was streamed and is retryable (HTTP 408/429/5xx or a
+    transport error); retry waits use exponential backoff capped at
+    ``retry_backoff_max_ms``. ``attempts`` counts HTTP sends and ``retries``
+    counts extra attempts across all rounds.
     """
     url = chat_completions_url(base_url)
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.10"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.11"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -558,6 +615,11 @@ async def one_request(
     default_delay_ms = max(0.0, float(tool_delay_ms or 0.0))
     jitter_ms = max(0.0, float(tool_delay_jitter_ms or 0.0))
     jitter_rng = random.Random(int(seed) * 1_000_003 + int(request_index) * 7919 + 17)
+    max_retries_n = max(0, int(max_retries or 0))
+    backoff_base_ms = max(0.0, float(retry_backoff_ms or 0.0))
+    backoff_max_ms = max(0.0, float(retry_backoff_max_ms or 0.0))
+    attempts_total = 0
+    retries_total = 0
     t0 = time.perf_counter()
     ttft_ms: float | None = None
     total_tokens = 0
@@ -581,15 +643,28 @@ async def one_request(
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
         rounds = round_idx
-        res = await _stream_round(session, url, payload, headers, timeout_s, t0, round_idx)
-        if not res["ok"]:
-            return {
-                "ok": False,
-                "err": res["err"],
-                "latency_ms": res["latency_ms"],
-                "rounds": rounds,
-                "tool_wait_ms": round(tool_wait_ms, 1),
-            }
+        res: dict[str, Any] = {}
+        for attempt_idx in range(max_retries_n + 1):
+            attempts_total += 1
+            res = await _stream_round(session, url, payload, headers, timeout_s, t0, round_idx)
+            if res.get("ok"):
+                break
+            can_retry = bool(res.get("retryable")) and attempt_idx < max_retries_n
+            if not can_retry:
+                return {
+                    "ok": False,
+                    "err": res.get("err", "request failed"),
+                    "error_kind": res.get("error_kind", "other"),
+                    "latency_ms": res.get("latency_ms", (time.perf_counter() - t0) * 1000.0),
+                    "rounds": rounds,
+                    "attempts": attempts_total,
+                    "retries": retries_total,
+                    "tool_wait_ms": round(tool_wait_ms, 1),
+                }
+            retries_total += 1
+            retry_wait_ms = _retry_delay_ms(attempt_idx + 1, backoff_base_ms, backoff_max_ms)
+            if retry_wait_ms > 0:
+                await asyncio.sleep(retry_wait_ms / 1000.0)
         if res["usage_tokens"] is not None:
             total_tokens += int(res["usage_tokens"])
         else:
@@ -639,7 +714,9 @@ async def one_request(
     total = time.perf_counter() - t0
     if ttft_ms is None:  # defensive: successful rounds always set ttft_ms
         return {"ok": False, "err": "no content or tool calls streamed",
+                "error_kind": "no_tokens",
                 "latency_ms": total * 1000.0, "rounds": rounds,
+                "attempts": attempts_total, "retries": retries_total,
                 "tool_wait_ms": round(tool_wait_ms, 1)}
     toks = total_tokens
     latency_ms = total * 1000.0
@@ -659,6 +736,8 @@ async def one_request(
         "token_source": "usage" if all_usage else "chunks",
         "tool_calls": total_tool_calls,
         "rounds": rounds,
+        "attempts": attempts_total,
+        "retries": retries_total,
         "finish_reason": finish_reason,
     }
 
@@ -1027,6 +1106,13 @@ def summarize_level(
     model_lats = [float(r.get("model_latency_ms", r.get("latency_ms", 0.0)) or 0.0) for r in ok]
     model_tpots = [float(r["model_tpot_ms"]) for r in ok if r.get("model_tpot_ms") is not None]
     loop_requests = sum(1 for v in rounds_vals if v > 1)
+    error_kinds: dict[str, int] = {}
+    for f in fails:
+        kind = str(f.get("error_kind") or "other")
+        error_kinds[kind] = error_kinds.get(kind, 0) + 1
+    retry_vals = [max(0, int(r.get("retries", 0) or 0)) for r in results]
+    retried_requests = sum(1 for v in retry_vals if v > 0)
+    total_retries = sum(retry_vals)
     ttft_limit = float(slo_ttft_ms) if slo_ttft_ms and slo_ttft_ms > 0 else None
     tpot_limit = float(slo_tpot_ms) if slo_tpot_ms and slo_tpot_ms > 0 else None
     slo_enabled = ttft_limit is not None or tpot_limit is not None
@@ -1052,6 +1138,11 @@ def summarize_level(
         "fail": len(fails),
         "error_rate": round(len(fails) / n, 4) if n else 0.0,
         "errors_sample": [str(f.get("err"))[:300] for f in fails[:3]],
+        "error_kinds": dict(sorted(error_kinds.items())),
+        "retried_requests": retried_requests,
+        "total_retries": total_retries,
+        "retry_rate": round(retried_requests / n, 4) if n else 0.0,
+        "avg_retries": round(total_retries / n, 2) if n else 0.0,
         "wall_s": round(wall_s, 3),
         "ttft_p50_ms": round(percentile(ttfts, 50), 1),
         "ttft_p90_ms": round(percentile(ttfts, 90), 1),
@@ -1277,6 +1368,9 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
+                    max_retries=getattr(args, "max_retries", 0),
+                    retry_backoff_ms=getattr(args, "retry_backoff_ms", 100.0),
+                    retry_backoff_max_ms=getattr(args, "retry_backoff_max_ms", 2000.0),
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -1345,6 +1439,9 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
+                    max_retries=getattr(args, "max_retries", 0),
+                    retry_backoff_ms=getattr(args, "retry_backoff_ms", 100.0),
+                    retry_backoff_max_ms=getattr(args, "retry_backoff_max_ms", 2000.0),
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -1434,6 +1531,9 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
+                    max_retries=getattr(args, "max_retries", 0),
+                    retry_backoff_ms=getattr(args, "retry_backoff_ms", 100.0),
+                    retry_backoff_max_ms=getattr(args, "retry_backoff_max_ms", 2000.0),
                 )
                 r["started_s"] = round(start_rel, 4)
                 r["finished_s"] = round(time.perf_counter() - t0, 4)
@@ -1579,6 +1679,9 @@ async def run(args: argparse.Namespace) -> int:
                     seed=getattr(args, "seed", 1234),
                     request_index=0,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
+                    max_retries=getattr(args, "max_retries", 0),
+                    retry_backoff_ms=getattr(args, "retry_backoff_ms", 100.0),
+                    retry_backoff_max_ms=getattr(args, "retry_backoff_max_ms", 2000.0),
                 )
 
     out: dict[str, Any] = {
@@ -1591,6 +1694,9 @@ async def run(args: argparse.Namespace) -> int:
         "prompt_style": args.prompt_style,
         "prompt_file": prompt_meta,
         "max_tool_rounds": int(getattr(args, "max_tool_rounds", 1)),
+        "max_retries": int(getattr(args, "max_retries", 0)),
+        "retry_backoff_ms": float(getattr(args, "retry_backoff_ms", 100.0)),
+        "retry_backoff_max_ms": float(getattr(args, "retry_backoff_max_ms", 2000.0)),
         "tool_delay_ms": float(getattr(args, "tool_delay_ms", 0.0) or 0.0) or None,
         "tool_delay_jitter_ms": float(getattr(args, "tool_delay_jitter_ms", 0.0) or 0.0) or None,
         "tool_exec_mode": getattr(args, "tool_exec_mode", "parallel"),
@@ -1687,6 +1793,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--input-tokens", type=int, default=512)
     ap.add_argument("--output-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=float, default=600.0)
+    ap.add_argument("--max-retries", type=int, default=0,
+                    help="retry transient failures per HTTP round before any token streams (HTTP 408/429/5xx or transport errors); default 0")
+    ap.add_argument("--retry-backoff-ms", type=float, default=100.0,
+                    help="base exponential backoff in ms before the first retry (default 100)")
+    ap.add_argument("--retry-backoff-max-ms", type=float, default=2000.0,
+                    help="cap for exponential retry backoff in ms (default 2000)")
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--cooldown", type=float, default=0.0)
     ap.add_argument("--prompt-mode", choices=("shared", "varied"), default="shared")
@@ -1736,6 +1848,12 @@ def main() -> int:
             raise SystemExit("--duration must be > 0 in open mode")
     if args.timeout <= 0:
         raise SystemExit("--timeout must be > 0")
+    if args.max_retries < 0:
+        raise SystemExit("--max-retries must be >= 0")
+    if args.retry_backoff_ms < 0:
+        raise SystemExit("--retry-backoff-ms must be >= 0")
+    if args.retry_backoff_max_ms < args.retry_backoff_ms:
+        raise SystemExit("--retry-backoff-max-ms must be >= --retry-backoff-ms")
     if args.max_tool_rounds < 1:
         raise SystemExit("--max-tool-rounds must be >= 1")
     if args.tool_delay_ms < 0:
