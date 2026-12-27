@@ -52,7 +52,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.3"
+SCHEMA_VERSION = "2.4"
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -252,7 +252,7 @@ async def one_request(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.3"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.4"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -402,15 +402,157 @@ def summarize_level(
     return level
 
 
+def summarize_timeseries(
+    results: list[dict[str, Any]],
+    bucket_seconds: float,
+    wall_s: float,
+    *,
+    slo_ttft_ms: float | None = None,
+    slo_tpot_ms: float | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Bucket requests by finish time and compute per-bucket throughput/latency.
+
+    Requests are attributed to the bucket containing their completion time, so
+    slow requests do not distort earlier buckets. Empty buckets are kept in the
+    series (metrics null) so gaps remain visible; stability statistics use only
+    non-empty buckets.
+    """
+    if bucket_seconds <= 0:
+        raise ValueError("bucket_seconds must be > 0")
+    n_buckets = max(1, int(math.ceil(wall_s / bucket_seconds))) if wall_s > 0 else 1
+    buckets: list[list[dict[str, Any]]] = [[] for _ in range(n_buckets)]
+    for r in results:
+        finished = r.get("finished_s")
+        if finished is None:
+            finished = float(r.get("latency_ms", 0.0) or 0.0) / 1000.0
+        idx = min(n_buckets - 1, max(0, int(float(finished) // bucket_seconds)))
+        buckets[idx].append(r)
+
+    ttft_limit = float(slo_ttft_ms) if slo_ttft_ms and slo_ttft_ms > 0 else None
+    tpot_limit = float(slo_tpot_ms) if slo_tpot_ms and slo_tpot_ms > 0 else None
+    slo_enabled = ttft_limit is not None or tpot_limit is not None
+    series: list[dict[str, Any]] = []
+    for idx, rs in enumerate(buckets):
+        ok = [r for r in rs if r.get("ok")]
+        fails = [r for r in rs if not r.get("ok")]
+        ttfts = [r["ttft_ms"] for r in ok]
+        tpots = [r["tpot_ms"] for r in ok]
+        lats = [r["latency_ms"] for r in ok]
+        toks = sum(int(r.get("tokens", 0)) for r in ok)
+        start_s = idx * bucket_seconds
+        width_s = min(bucket_seconds, max(0.0, wall_s - start_s))
+        partial = width_s < bucket_seconds - 1e-9
+        slo_ok: int | None = None
+        slo_attainment: float | None = None
+        if slo_enabled:
+            def _meets(r: dict[str, Any]) -> bool:
+                if ttft_limit is not None and float(r.get("ttft_ms", 0.0)) > ttft_limit:
+                    return False
+                if tpot_limit is not None and float(r.get("tpot_ms", 0.0)) > tpot_limit:
+                    return False
+                return True
+
+            slo_ok = sum(1 for r in ok if _meets(r))
+            slo_attainment = round(slo_ok / len(rs), 4) if rs else None
+        series.append({
+            "bucket": idx,
+            "start_s": round(start_s, 3),
+            "end_s": round(min(wall_s, (idx + 1) * bucket_seconds), 3),
+            "duration_s": round(width_s, 3),
+            "partial": partial,
+            "n": len(rs),
+            "ok": len(ok),
+            "fail": len(fails),
+            "error_rate": round(len(fails) / len(rs), 4) if rs else 0.0,
+            "output_tps": round(toks / width_s, 1) if width_s > 0 else 0.0,
+            "rps": round(len(ok) / width_s, 2) if width_s > 0 else 0.0,
+            "ttft_p50_ms": round(percentile(ttfts, 50), 1) if ttfts else None,
+            "ttft_p95_ms": round(percentile(ttfts, 95), 1) if ttfts else None,
+            "ttft_p99_ms": round(percentile(ttfts, 99), 1) if ttfts else None,
+            "tpot_p95_ms": round(percentile(tpots, 95), 2) if tpots else None,
+            "latency_p95_ms": round(percentile(lats, 95), 1) if lats else None,
+            "slo_ok": slo_ok,
+            "slo_attainment": slo_attainment,
+        })
+
+    nonempty = [b for b in series if b["n"] > 0]
+    # Stability statistics exclude the trailing partial bucket (short soak drain).
+    stable = [b for b in nonempty if not b.get("partial")]
+    if not stable:
+        stable = nonempty
+    tps_values = [float(b["output_tps"]) for b in stable]
+    ttft_values = [float(b["ttft_p95_ms"]) for b in stable if b["ttft_p95_ms"] is not None]
+
+    def _mean(xs: list[float]) -> float | None:
+        return sum(xs) / len(xs) if xs else None
+
+    def _half_drift(values: list[float]) -> float | None:
+        if len(values) < 2:
+            return None
+        mid = len(values) // 2
+        first = _mean(values[:mid])
+        second = _mean(values[mid:])
+        if first is None or second is None or first == 0:
+            return None
+        return round((second - first) / first * 100.0, 2)
+
+    mean_tps = _mean(tps_values)
+    if mean_tps and len(tps_values) > 1:
+        variance = sum((v - mean_tps) ** 2 for v in tps_values) / len(tps_values)
+        cv = round(math.sqrt(variance) / mean_tps * 100.0, 2)
+    else:
+        cv = 0.0 if len(tps_values) <= 1 else None
+    slo_values = [float(b["slo_attainment"]) for b in nonempty if b.get("slo_attainment") is not None]
+    stability = {
+        "bucket_seconds": bucket_seconds,
+        "total_buckets": len(series),
+        "non_empty_buckets": len(nonempty),
+        "partial_buckets": sum(1 for b in series if b.get("partial")),
+        "stability_buckets": len(stable),
+        "mean_output_tps": round(mean_tps, 1) if mean_tps is not None else None,
+        "output_tps_cv_pct": cv,
+        "output_tps_drift_pct": _half_drift(tps_values),
+        "ttft_p95_drift_pct": _half_drift(ttft_values),
+        "error_buckets": sum(1 for b in series if b["fail"] > 0),
+        "max_error_rate": round(max((float(b["error_rate"]) for b in series), default=0.0), 4),
+        "slo_attainment_min": round(min(slo_values), 4) if slo_values else None,
+    }
+    return series, stability
+
+
+def _attach_timeseries(
+    level: dict[str, Any],
+    results: list[dict[str, Any]],
+    wall_s: float,
+    bucket_seconds: float,
+    slo_ttft_ms: float,
+    slo_tpot_ms: float,
+) -> None:
+    if bucket_seconds <= 0:
+        return
+    series, stability = summarize_timeseries(
+        results,
+        bucket_seconds,
+        wall_s,
+        slo_ttft_ms=slo_ttft_ms,
+        slo_tpot_ms=slo_tpot_ms,
+    )
+    level["series"] = series
+    level["stability"] = stability
+
+
 async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any]:
     sem = asyncio.Semaphore(concurrency)
     connector = aiohttp.TCPConnector(limit=0)
     results: list[dict[str, Any]] = []
 
     async with aiohttp.ClientSession(connector=connector) as session:
+        t0 = time.perf_counter()
+
         async def worker(i: int) -> None:
             prompt, messages, max_tokens = request_for_index(args, i)
             async with sem:
+                start_rel = time.perf_counter() - t0
                 r = await one_request(
                     session,
                     args.base_url,
@@ -421,13 +563,14 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
                     args.api_key,
                     messages=messages,
                 )
+                r["started_s"] = round(start_rel, 4)
+                r["finished_s"] = round(time.perf_counter() - t0, 4)
                 results.append(r)
 
-        t0 = time.perf_counter()
         await asyncio.gather(*(worker(i) for i in range(args.num_prompts)))
         wall = time.perf_counter() - t0
 
-    return summarize_level(
+    level = summarize_level(
         concurrency,
         results,
         wall,
@@ -435,6 +578,68 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
         slo_ttft_ms=getattr(args, "slo_ttft_ms", 0.0),
         slo_tpot_ms=getattr(args, "slo_tpot_ms", 0.0),
     )
+    _attach_timeseries(
+        level, results, wall,
+        getattr(args, "bucket_seconds", 0.0) or 0.0,
+        getattr(args, "slo_ttft_ms", 0.0) or 0.0,
+        getattr(args, "slo_tpot_ms", 0.0) or 0.0,
+    )
+    return level
+
+
+async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any]:
+    """Closed-loop soak: keep ``concurrency`` workers busy for --soak-seconds."""
+    connector = aiohttp.TCPConnector(limit=0)
+    results: list[dict[str, Any]] = []
+    t0 = time.perf_counter()
+    deadline = t0 + args.soak_seconds
+    next_index = 0
+
+    async with aiohttp.ClientSession(connector=connector) as session:
+        async def worker() -> None:
+            nonlocal next_index
+            while time.perf_counter() < deadline:
+                i = next_index
+                next_index += 1
+                prompt, messages, max_tokens = request_for_index(args, i)
+                start_rel = time.perf_counter() - t0
+                r = await one_request(
+                    session,
+                    args.base_url,
+                    args.model,
+                    prompt,
+                    max_tokens,
+                    args.timeout,
+                    args.api_key,
+                    messages=messages,
+                )
+                r["started_s"] = round(start_rel, 4)
+                r["finished_s"] = round(time.perf_counter() - t0, 4)
+                results.append(r)
+
+        await asyncio.gather(*(worker() for _ in range(concurrency)))
+        wall = time.perf_counter() - t0
+
+    level = summarize_level(
+        concurrency,
+        results,
+        wall,
+        args.output_tokens,
+        slo_ttft_ms=getattr(args, "slo_ttft_ms", 0.0),
+        slo_tpot_ms=getattr(args, "slo_tpot_ms", 0.0),
+    )
+    level.update({
+        "soak": True,
+        "duration_s": float(args.soak_seconds),
+        "target_concurrency": concurrency,
+    })
+    _attach_timeseries(
+        level, results, wall,
+        getattr(args, "bucket_seconds", 0.0) or 0.0,
+        getattr(args, "slo_ttft_ms", 0.0) or 0.0,
+        getattr(args, "slo_tpot_ms", 0.0) or 0.0,
+    )
+    return level
 
 
 def build_arrival_offsets(rate_rps: float, duration_s: float, process: str, rng: random.Random) -> list[float]:
@@ -469,6 +674,7 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
         async def worker(i: int) -> None:
             nonlocal active
             prompt, messages, max_tokens = request_for_index(args, i)
+            start_rel = time.perf_counter() - t0
             try:
                 r = await one_request(
                     session,
@@ -480,6 +686,8 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
                     args.api_key,
                     messages=messages,
                 )
+                r["started_s"] = round(start_rel, 4)
+                r["finished_s"] = round(time.perf_counter() - t0, 4)
                 results.append(r)
             finally:
                 active -= 1
@@ -500,7 +708,7 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
 
     busy_s = sum(float(r.get("latency_ms", 0.0) or 0.0) for r in results) / 1000.0
     avg_in_flight = busy_s / wall if wall > 0 else 0.0
-    return summarize_level(
+    level = summarize_level(
         None,
         results,
         wall,
@@ -514,6 +722,13 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
         peak_in_flight=peak_in_flight,
         avg_in_flight=avg_in_flight,
     )
+    _attach_timeseries(
+        level, results, wall,
+        getattr(args, "bucket_seconds", 0.0) or 0.0,
+        getattr(args, "slo_ttft_ms", 0.0) or 0.0,
+        getattr(args, "slo_tpot_ms", 0.0) or 0.0,
+    )
+    return level
 
 
 def parse_concurrency(raw: str) -> list[int]:
@@ -558,6 +773,8 @@ def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
 
 async def run(args: argparse.Namespace) -> int:
     load_mode = getattr(args, "load_mode", "closed")
+    soak_seconds = getattr(args, "soak_seconds", 0.0) or 0.0
+    bucket_seconds = getattr(args, "bucket_seconds", 0.0) or 0.0
     if load_mode == "open":
         args.request_rate_values = parse_request_rates(args.request_rate)
         args.concurrency_values = []
@@ -599,10 +816,12 @@ async def run(args: argparse.Namespace) -> int:
         "prompt_file": prompt_meta,
         "input_tokens_approx": args.input_tokens,
         "output_tokens": args.output_tokens,
-        "num_prompts": args.num_prompts if load_mode == "closed" else None,
+        "num_prompts": args.num_prompts if load_mode == "closed" and soak_seconds <= 0 else None,
         "load_mode": load_mode,
         "request_rates": args.request_rate_values,
         "duration_s": args.duration if load_mode == "open" else None,
+        "soak_seconds": soak_seconds if load_mode == "closed" and soak_seconds > 0 else None,
+        "bucket_seconds": bucket_seconds if bucket_seconds > 0 else None,
         "arrival_process": args.arrival_process if load_mode == "open" else None,
         "seed": args.seed,
         "warmup": args.warmup,
@@ -636,7 +855,10 @@ async def run(args: argparse.Namespace) -> int:
         for idx, concurrency in enumerate(args.concurrency_values):
             if idx > 0 and args.cooldown > 0:
                 await asyncio.sleep(args.cooldown)
-            level = await run_level(args, concurrency)
+            if soak_seconds > 0:
+                level = await run_soak_level(args, concurrency)
+            else:
+                level = await run_level(args, concurrency)
             out["levels"].append(level)
             total_ok += level["ok"]
             print(
@@ -672,6 +894,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--arrival-process", choices=("constant", "poisson"), default="constant",
                     help="open-loop arrival process")
     ap.add_argument("--num-prompts", type=int, default=32)
+    ap.add_argument("--soak-seconds", type=float, default=0.0,
+                    help="closed-loop soak duration in seconds; when > 0, keeps --concurrency workers busy for this long instead of --num-prompts")
+    ap.add_argument("--bucket-seconds", type=float, default=0.0,
+                    help="time-series bucket size in seconds (closed or open); 0 disables series/stability output")
     ap.add_argument("--input-tokens", type=int, default=512)
     ap.add_argument("--output-tokens", type=int, default=256)
     ap.add_argument("--timeout", type=float, default=600.0)
@@ -695,9 +921,15 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.input_tokens <= 0 or args.output_tokens <= 0:
         raise SystemExit("--input-tokens and --output-tokens must be > 0")
-    if args.load_mode == "closed" and args.num_prompts <= 0:
+    if args.soak_seconds < 0:
+        raise SystemExit("--soak-seconds must be >= 0")
+    if args.bucket_seconds < 0:
+        raise SystemExit("--bucket-seconds must be >= 0")
+    if args.load_mode == "closed" and args.soak_seconds <= 0 and args.num_prompts <= 0:
         raise SystemExit("--num-prompts must be > 0")
     if args.load_mode == "open":
+        if args.soak_seconds > 0:
+            raise SystemExit("--soak-seconds is only for closed mode; use --duration with --load-mode open")
         if not args.request_rate.strip():
             raise SystemExit("--load-mode open requires --request-rate, e.g. --request-rate 2,4,8")
         try:
