@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 新增开环到达率模式：`--load-mode open`、`--request-rate`（逗号分隔多个目标 req/s）、`--duration`、`--arrival-process constant|poisson`；输出 `request_rate_rps`、`duration_s`、`arrival_process`、`peak_in_flight`、`avg_in_flight`，并复用 TTFT/TPOT/吞吐/错误率/SLO/goodput 统计；schema 升至 `2.2`。
+- `analyze.py`：第 4 节支持 closed-loop 并发曲线与 open-loop 请求率表并存，第 5 节 SLO 表按 `c=<n>` / `r=<n>rps` 显示档位；summary runs 增加 `load_mode`、`request_rates`、`duration_s`、`arrival_process`；旧结果保持兼容。
+- `gate.py`：按档位类型（并发或目标请求率）匹配基线/候选，输出与 Markdown 使用 `c=<n>` / `r=<n>rps`，缺失档位与阈值检查对两种模式通用。
+- `run_all.sh` 支持 `LOAD_MODE=closed|open`、`REQUEST_RATES`、`DURATION`、`ARRIVAL_PROCESS`；Makefile 新增 `make mock-open`；CI 增加 open-loop mock 冒烟步骤。
+- 测试增至 22 项（Windows 19 passed, 3 skipped）：覆盖请求率解析、constant/Poisson 到达计划、open 汇总、报告请求率表、open 门禁、open mock 端到端。
+
 ## v0.3.0 — 2026-12-27
 
 ### Added

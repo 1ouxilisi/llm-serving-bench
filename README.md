@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/github/license/1ouxilisi/llm-serving-bench)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
-面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，并比较 **TP scaling × prefix caching × 并发曲线**；支持 **SLO goodput** 与 **基线回归门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、这次改动有没有退化”。
+面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，支持**闭环并发**与**开环到达率**两种负载模型，并比较 **TP scaling × prefix caching × 并发/请求率曲线**；支持 **SLO goodput** 与 **基线回归门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、目标 RPS 下能不能达标、这次改动有没有退化”。
 
-当前版本：**v0.3.0**（2026-12-27）。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照；v0.3.0 新增可选 SLO/goodput 统计、`gate.py` 回归门禁与 CI 冒烟验证。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+当前版本：**v0.4.0**（2026-12-27）。在 v0.3.0 的 SLO/goodput 与回归门禁基础上，新增开环（constant/Poisson）到达率压测、请求率曲线报告与 open-loop 门禁支持。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
 
 ## 核心结论（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct）
 
@@ -26,11 +26,36 @@ MOCK=1 bash run_all.sh
 
 会启动 `tools/mock_server.py`，跑 `TP {1,2} × cache {on,off} × 并发 {1,4}` 四个点，生成：
 
-- `results/mock/report.md` — Markdown 报告（运行汇总、TP scaling、prefix caching、并发曲线）
+- `results/mock/report.md` — Markdown 报告（运行汇总、TP scaling、prefix caching、并发曲线、可选 SLO 表）
 - `results/mock/summary.json` — 机器可读摘要
 - `results/mock/mock_tp*.json` — 每个点的原始结果
 
+开环 mock 冒烟：
+
+```bash
+make mock-open
+# 等价于：MOCK=1 LOAD_MODE=open REQUEST_RATES="4,8" DURATION=1 RESULTS_DIR=results/mock-open PORT=18010 bash run_all.sh
+```
+
 > mock 结果只验证压测链路（流式解析、usage、分位数、报告生成），**不是 GPU 性能**；报告会自动标注 “Mock data detected”。
+
+## 开环到达率压测（v0.4.0）
+
+除固定并发闭环外，`bench.py` 支持按目标请求率（RPS）开环发请求，用于回答“服务在 8 RPS 下能否满足 SLO”：
+
+```bash
+python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+  --load-mode open --request-rate 2,4,8,16 --duration 10 \
+  --arrival-process poisson --prompt-style instruct \
+  --slo-ttft-ms 150 --slo-tpot-ms 8 \
+  --tag open_2_4_8_16 --out results/open_2_4_8_16.json
+```
+
+- `--request-rate` 支持逗号分隔多个目标到达率；`--duration` 为每个档位的到达窗口秒数。
+- `--arrival-process constant` 按固定间隔发请求（`n = floor(rate × duration)`）；`poisson` 用指数间隔到达（由 `--seed` 固定可复现）。两种模式都从窗口开始时刻发出首个请求。
+- 每个档位输出 `request_rate_rps`、`duration_s`、`arrival_process`、`peak_in_flight`、`avg_in_flight`，以及和闭环相同的 TTFT/TPOT/吞吐/错误率/可选 SLO/goodput 指标；JSON schema 升至 `2.2`，旧结果仍按 closed 模式兼容读取。
+- 开环不设客户端并发上限（真实服务端排队会体现在延迟里）；目标 RPS 高于服务容量时 in-flight 会持续增长，建议先用较小 `--duration` 试探并依赖 `--timeout` 保护。
+- `analyze.py` 第 4 节新增 `Open-loop request rate` 表，第 5 节 SLO 表按 `r=<rate>rps` 展示档位；`gate.py` 支持按请求率档位做门禁比较（输出 `r=8rps` 行）。`run_all.sh` 可通过环境变量 `LOAD_MODE=open REQUEST_RATES="2,4,8" DURATION=10 ARRIVAL_PROCESS=poisson` 批量跑矩阵。
 
 ## 生产验收：SLO goodput 与回归门禁（v0.3.0）
 
@@ -51,7 +76,7 @@ python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruc
 
 ### 2) 基线回归门禁 `gate.py`
 
-同一模型、同一 prompt/并发/输出配置下，用候选结果和基线逐并发档对比：
+同一模型、同一负载模式与 prompt/并发或请求率/输出配置下，用候选结果和基线逐档位对比（闭环 `c=<n>` / 开环 `r=<n>rps`）：
 
 ```bash
 python gate.py --baseline results/baseline.json --candidate results/candidate.json \
@@ -61,7 +86,7 @@ python gate.py --baseline results/baseline.json --candidate results/candidate.js
 ```
 
 - 检查项：output tok/s 跌幅、TTFT p95 涨幅、TPOT p95 涨幅、候选错误率上限；两边都有 SLO 数据时再检查 SLO 达成率跌幅（百分点）。
-- 任一共通并发档有指标超阈值，或某侧缺少另一侧存在的并发档，门禁失败（`--allow-missing` 可只对覆盖缺口放行）。
+- 任一共通档位有指标超阈值，或某侧缺少另一侧存在的档位，门禁失败（`--allow-missing` 可只对候选侧覆盖缺口放行）。闭环结果按并发档匹配，开环结果按目标请求率档位匹配。
 - 退出码：`0` 通过，`2` 回归/覆盖失败，`1` 输入文件错误；可直接接入 CI 或上线前检查。
 - `run_all.sh` 也支持自动门禁：设置 `GATE_BASELINE=/path/baseline.json` 后，矩阵与报告结束后自动拿候选档 `tp1_cache_on.json` 跑门禁（可用 `GATE_CANDIDATE` 指定候选文件），退出码沿用 gate 语义。
 
@@ -198,10 +223,14 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `READY_TIMEOUT` | `900` | 等 `/health` 的超时秒数 |
 | `CONTINUE_ON_ERROR` | `0` | 某档失败后是否继续跑完其他档 |
 | `SLO_TTFT_MS` / `SLO_TPOT_MS` | `0` / `0` | 可选 SLO 阈值（0 关闭）；透传给 `bench.py` 计算 goodput |
+| `LOAD_MODE` | `closed` | `closed` 闭环并发或 `open` 开环到达率 |
+| `REQUEST_RATES` | `2,4,8` | 开环模式的目标请求率列表（req/s） |
+| `DURATION` | `5` | 开环模式每个请求率档位的到达窗口秒数 |
+| `ARRIVAL_PROCESS` | `constant` | 开环到达过程：`constant` 或 `poisson` |
 | `GATE_BASELINE` | 空 | 设置后矩阵结束自动运行 `gate.py`，值为基线原始 JSON 路径 |
 | `GATE_CANDIDATE` | `${RESULTS_DIR}/${TAG_PREFIX}tp1_cache_on.json` | `GATE_BASELINE` 模式下要对比的候选原始 JSON |
 
-`bench.py` 额外参数：`--api-key`（或 `OPENAI_API_KEY`）、`--timeout`、`--seed`、`--warmup`、`--cooldown`、`--prompt-mode`、`--prompt-style`、`--slo-ttft-ms`、`--slo-tpot-ms`、`--out`。
+`bench.py` 额外参数：`--load-mode closed|open`、`--request-rate`、`--duration`、`--arrival-process constant|poisson`、`--api-key`（或 `OPENAI_API_KEY`）、`--timeout`、`--seed`、`--warmup`、`--cooldown`、`--prompt-mode`、`--prompt-style`、`--slo-ttft-ms`、`--slo-tpot-ms`、`--out`。
 
 ## 文件
 
@@ -209,25 +238,26 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 |---|---|
 | `LICENSE` | MIT 许可证 |
 | `CHANGELOG.md` | 版本变更与实测摘要 |
-| `Makefile` | 快捷命令：`make test` / `make mock` / `make dry-run` |
-| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + mock 全矩阵 |
+| `Makefile` | 快捷命令：`make test` / `make mock` / `make mock-open` / `make gate BASELINE=... CANDIDATE=...` / `make dry-run` |
+| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + closed/open mock 全矩阵 + 门禁冒烟 |
 | `serve.sh` | Docker 起 vLLM；支持 TP / cache / GPUs / 启动参数 / `--dry-run`，等待 `/health` 并打印日志诊断 |
-| `bench.py` | 异步流式压测；TTFT p50/p90/p95/p99、TPOT、吞吐、rps、错误率、可选 SLO/goodput、原子写 JSON |
-| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；按 tag 去重保留最新 |
-| `gate.py` | 基线 vs 候选回归门禁：吞吐跌幅、TTFT/TPOT p95 涨幅、错误率与 SLO 达成率阈值，输出 Markdown/JSON 并以退出码判定 |
-| `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；自动清理容器/子进程，结束后生成报告；可选自动回归门禁 |
+| `bench.py` | 异步流式压测；closed 并发与 open 到达率（constant/Poisson）、TTFT/TPOT、吞吐、错误率、可选 SLO/goodput、原子写 JSON（schema 2.2） |
+| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线与开环请求率表、按 tag 去重保留最新 |
+| `gate.py` | 基线 vs 候选回归门禁：按并发档或请求率档比较吞吐跌幅、TTFT/TPOT p95 涨幅、错误率与 SLO 达成率阈值，输出 Markdown/JSON 并以退出码判定 |
+| `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；`LOAD_MODE=closed|open` 切换负载模型，自动清理容器/子进程并生成报告；可选自动回归门禁 |
 | `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`） |
 | `tools/wait_gpu_and_bench.ps1` | 等待本机安全回归结束 + GPU 空闲，卸载 Ollama，自动跑独占 vLLM 压测并写报告（需连续 5 分钟无 runner） |
 | `tools/gap_bench.ps1` | 短空隙守候：等 15s 无 runner 即起 eager vLLM；runner 回来立即中止自己的 vLLM，不杀其他任务 |
 | `tools/run_vllm_cudagraph.ps1` | 干净窗口一次性跑默认 CUDA Graph vLLM 压测并生成报告 |
 | `tools/run_local_matrix.ps1` | 本地单卡可复用矩阵：等待安静窗口，跑 instruct prompt 的 cache on/off（`tp1_cache_on`/`tp1_cache_off`），支持 `-PromptMode shared|varied`、`-SloTtftMs`/`-SloTpotMs`、可加 `-IncludeOllama`；被抢占自动放弃本次数据 |
-| `tests/test_bench.py` | 16 项测试：分位数、prompt 两种风格、SLO/goodput、报告与 SLO 表、gate 通过/回归/缺失并发档、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、mock 端到端 |
+| `tests/test_bench.py` | 22 项测试：分位数、prompt 两种风格、SLO/goodput、开环到达计划与汇总、报告 SLO/开环表、gate 通过/回归/缺失档位（closed & open）、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open mock 端到端 |
 
 ## 验证
 
 ```bash
-python3 -m pytest -q tests    # Linux/WSL: 16 passed；Windows: 13 passed, 3 skipped（POSIX bash 相关）
-MOCK=1 bash run_all.sh        # 4 个 mock 点，0 失败，生成 results/mock/report.md
+python3 -m pytest -q tests    # Linux/WSL: 22 passed；Windows: 19 passed, 3 skipped（POSIX bash 相关）
+MOCK=1 bash run_all.sh        # closed mock 4 个点，0 失败
+make mock-open                # open-loop mock 4 个点，0 失败，生成 results/mock-open/report.md
 python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Makefile 快捷跑
 ```
 
@@ -238,5 +268,6 @@ python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Ma
 - 默认 `prompt_style=words` 的旧结果里，Qwen2.5-0.5B-Instruct 平均只输出约 13 个 token（Ollama 约 31 个）；`instruct` 模式下 vLLM 输出满 64 token，但 Ollama 仍平均约 23 token。跨引擎请用 `tok/s/stream @peak`（聚合吞吐 ÷ 并发）以及 TTFT/TPOT，不能直接比较聚合 `output tok/s`；同一引擎内的并发趋势仍可比较。
 - `bench.py` 只覆盖 OpenAI 兼容的 `/v1/chat/completions` 流式接口，不含 embeddings / rerank / 多轮 agent 场景。
 - prefix caching 比较使用 `shared` prompt 验证收益；`varied` 对照用于证明无共享前缀时收益消失；真实缓存命中还取决于服务端缓存策略和请求顺序。
-- `gate.py` 只接受 `bench.py` 原始 JSON（不是 `summary.json`），并且只比较两边共有的并发档；做门禁时基线/候选必须保持相同模型、prompt 参数与并发档配置，否则差异不可归因。
+- `gate.py` 只接受 `bench.py` 原始 JSON（不是 `summary.json`）；闭环按并发档、开环按目标请求率档位比较共有档位。做门禁时基线/候选必须保持相同模型、负载模式、prompt 参数与档位配置，否则差异不可归因。
+- 开环模式不设客户端并发上限，也不是带 ramp-up 的持续压测：目标 RPS 超出服务容量时 in-flight 会持续堆积，`avg_in_flight`/`peak_in_flight` 可用来判断是否过载；`wall_s` 包含窗口结束后的在途请求排空时间。客户端调度本身受 Python 事件循环与机器负载影响，结果用于容量/回归参考而非硬件精确基准。
 - SLO 阈值因业务而异：`--slo-ttft-ms`/`--slo-tpot-ms` 默认关闭（0），未启用时报告不显示 SLO 列；`slo_attainment` 的分母包含失败请求。
