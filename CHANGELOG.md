@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.0 — 2026-12-27
+
+### Added
+
+- `bench.py` 工具调用（tool / function calling）回放：`--prompt-file` 的 JSONL 记录新增可选 `tools`（非空对象数组）与 `tool_choice`（字符串或对象，必须与 `tools` 同用）；`prompt_file` 元数据新增 `tool_records`。`one_request` 将 `tools`/`tool_choice` 原样放入 `/v1/chat/completions` 请求体，并解析流式 `delta.tool_calls`（function name 或非空 arguments 片段）：TTFT 在首个 tool_call 片段到达时计时，缺少 `usage` 时按 content + tool_call 片段近似 token；每个成功请求记录 `tool_calls`（不同 index 计数）与 `finish_reason`。schema 升至 `2.7`，旧结果保持兼容。
+- `bench.py` 档位汇总新增 `tool_call_requests`、`tool_call_rate`（返回 ≥1 个 tool call 的成功请求 ÷ 总请求数）与 `avg_tool_calls`（成功请求平均 tool call 数）；纯文本负载恒为 0。
+- `tools/mock_server.py`：当请求带非空 `tools` 且 `tool_choice != "none"` 时，按 `max_tokens` 分片流式返回 `delta.tool_calls`（首个分片带 id + functions.name，末片 `finish_reason="tool_calls"`，usage 与 token 计数口径不变），用于 CPU 冒烟。
+- `analyze.py`：运行汇总表在存在 tool call 活动时追加 `tool calls @peak` 列（百分比），数据集 prompt 描述追加 `, N with tools`；summary 的 `peak` 保留相关字段。
+- `examples/tool_replay_sample.jsonl`（1 条单轮 + 1 条多轮，均带 `tools`，含 `tool_choice` 对象与 `max_tokens` 覆盖）；Makefile 新增 `make mock-tools`；CI 新增 tool-calling replay mock 冒烟步骤（PORT 18004）。
+- 测试增至 39 项（Linux 39 passed）：新增 JSONL `tools`/`tool_choice` 加载与校验、`_delta_token_signal` 文本/工具调用/空分片解析、档位 tool call 指标汇总、报告 `tool calls @peak` 列与数据集 tools 标注、tool-calling mock 端到端（`tool_call_rate == 1.0`、`avg_tool_calls == 1.0`、报告与 summary 校验）。
+
 ## v0.8.0 — 2026-12-27
 
 ### Added
