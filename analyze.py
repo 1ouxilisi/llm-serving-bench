@@ -11,6 +11,7 @@ Tables:
   3. Prefix caching    : cache on vs off at the lowest common concurrency + peak tok/s
   4. Load curves       : closed-loop concurrency and open-loop request-rate curves
   5. SLO attainment    : optional, when bench.py ran with --slo-ttft-ms/--slo-tpot-ms
+  6. Time-series       : optional, when bench.py ran with --bucket-seconds
 """
 from __future__ import annotations
 
@@ -158,6 +159,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "input_tokens": r.get("input_tokens_approx"),
             "output_tokens": r.get("output_tokens"),
             "num_prompts": r.get("num_prompts"),
+            "soak_seconds": r.get("soak_seconds"),
+            "bucket_seconds": r.get("bucket_seconds"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
             "peak": peak,
@@ -378,12 +381,88 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                 )
         lines.append("")
 
+    # 6. Time-series stability (optional, when --bucket-seconds was enabled)
+    series_entries: list[dict[str, Any]] = []
+    for r in runs:
+        for key, lv in sorted(level_map(r).items(), key=lambda kv: level_sort_key(kv[0])):
+            if lv.get("series"):
+                series_entries.append({
+                    "tag": str(r.get("tag", "-")),
+                    "level": level_label(key),
+                    "level_key": key,
+                    "series": lv.get("series") or [],
+                    "stability": lv.get("stability") or {},
+                })
+    if series_entries:
+        lines.extend([
+            "## 6. Time-series stability (soak)",
+            "",
+            "> Requests are bucketed by completion time. Throughput uses each bucket's actual width; drift/CV use full buckets only (trailing partial bucket excluded). Drift compares the mean of the second half vs the first half; CV = std/mean of per-bucket output tok/s.",
+            "",
+            "| tag | level | bucket_s | buckets | mean output tok/s | CV% | tok/s drift | TTFT p95 drift | error buckets | max error rate | min SLO attain |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for entry in series_entries:
+            st = entry["stability"]
+            cv = st.get("output_tps_cv_pct")
+            tps_drift = st.get("output_tps_drift_pct")
+            ttft_drift = st.get("ttft_p95_drift_pct")
+            slo_min = st.get("slo_attainment_min")
+            lines.append(
+                f"| {entry['tag']} | {entry['level']} | {st.get('bucket_seconds', '-')} | "
+                f"{st.get('non_empty_buckets', 0)}/{st.get('total_buckets', 0)} | "
+                f"{st.get('mean_output_tps', '-')} | "
+                f"{f'{cv:.1f}%' if isinstance(cv, (int, float)) else 'n/a'} | "
+                f"{fmt_pct(tps_drift)} | {fmt_pct(ttft_drift, lower_is_better=True)} | "
+                f"{st.get('error_buckets', 0)} | "
+                f"{float(st.get('max_error_rate', 0.0)) * 100:.1f}% | "
+                f"{f'{float(slo_min) * 100:.1f}%' if isinstance(slo_min, (int, float)) else 'n/a'} |"
+            )
+        lines.append("")
+        for entry in series_entries:
+            series = entry["series"]
+            if len(series) > 60:
+                lines.append(f"> {entry['tag']} {entry['level']}: {len(series)} buckets omitted from Markdown; full series is in summary.json.")
+                lines.append("")
+                continue
+            lines.extend([
+                f"### Time series: {entry['tag']} {entry['level']}",
+                "",
+                "| bucket | start_s | n | ok | fail | output tok/s | rps | TTFT p95 ms | TPOT p95 ms | error rate | SLO attain |",
+                "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ])
+            for b in series:
+                ttft = b.get("ttft_p95_ms")
+                tpot = b.get("tpot_p95_ms")
+                slo = b.get("slo_attainment")
+                lines.append(
+                    f"| {b.get('bucket', '-')} | {b.get('start_s', '-')} | {b.get('n', 0)} | "
+                    f"{b.get('ok', 0)} | {b.get('fail', 0)} | {b.get('output_tps', 0)} | "
+                    f"{b.get('rps', 0)} | {f'{ttft} ms' if ttft is not None else '-'} | "
+                    f"{f'{tpot} ms' if tpot is not None else '-'} | "
+                    f"{float(b.get('error_rate', 0.0)) * 100:.1f}% | "
+                    f"{f'{float(slo) * 100:.1f}%' if isinstance(slo, (int, float)) else '-'} |"
+                )
+            lines.append("")
+
     summary = {
         "generated_at": generated,
         "mock_detected": mock_detected,
         "runs": run_summaries,
         "cache_pairs": pairs,
     }
+    if series_entries:
+        by_run_tag: dict[str, list[dict[str, Any]]] = {}
+        for entry in series_entries:
+            by_run_tag.setdefault(entry["tag"], []).append({
+                "level": entry["level"],
+                "stability": entry["stability"],
+                "series": entry["series"],
+            })
+        for run_summary in run_summaries:
+            entries = by_run_tag.get(run_summary["tag"])
+            if entries:
+                run_summary["time_series"] = entries
     return "\n".join(lines), summary
 
 
