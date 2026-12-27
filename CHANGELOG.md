@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.15.0 — 2026-12-27
+
+- `gate.py` 新增可选质量阈值 `--max-retry-rate` 与 `--max-truncated-rate`（0–1）：按共有档位检查候选 `retry_rate` / `truncated_rate` 是否超限；默认不启用，不影响旧行为；启用时旧候选项缺少对应字段直接失败并提示需要 bench.py v0.13+/v0.14+。阈值、检查行、Markdown 报告与 JSON `thresholds`/`failures` 同步输出；gate JSON schema 升至 `1.3`（bench schema 仍为 `2.12`）。
+- `tests/test_bench.py` 增至 60 项（Linux 60 passed）：新增 gate 重试率/截断率通过、超限失败、旧结果缺字段失败及 CLI 透传；现有 gate schema 断言更新为 1.3。
+- CI 回归门禁冒烟追加对 `results/mock-ci-truncated/mock_tp1_cache_on.json` 的检查：`--max-error-rate 0.5 --max-retry-rate 0.5 --max-truncated-rate 0.5`。
+
 ## v0.14.0 — 2026-12-27
 
 - `bench.py` 流完整性跟踪：`_stream_round` 记录 `[DONE]` 与 `finish_reason`，仅两者同时出现时 `stream_complete=true`；成功请求保留该字段，多轮工具回路任一轮不完整即整请求不完整。新增 `--strict-stream`：已流出 token 但缺少 `[DONE]` 或 `finish_reason` 时记为失败 `error_kind="truncated"`（不重试）；默认宽松模式保持原成功口径。档位新增 `truncated_requests`/`truncated_rate`；顶层新增 `strict_stream`；schema 升至 `2.12`，User-Agent 升至 `llm-serving-bench/2.12`。

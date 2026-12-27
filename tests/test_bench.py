@@ -601,7 +601,7 @@ def test_gate_server_side_checks():
     assert ok["passed"] is True
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
     assert {"server_prefix_cache_hit_rate", "server_kv_cache_usage_max", "server_preemptions"} <= metrics
-    assert ok["schema_version"] == "1.2"
+    assert ok["schema_version"] == "1.3"
     md = gate.render_markdown(ok)
     assert "server prefix cache hit rate" in md and "50.0%" in md
 
@@ -621,6 +621,58 @@ def test_gate_server_side_checks():
     missing = gate.evaluate_gate(base, no_sm, max_kv_cache_usage=0.5)
     assert missing["passed"] is False
     assert any(f["metric"] == "server_metrics" for f in missing["failures"])
+
+
+def test_gate_retry_and_truncated_rate_checks(tmp_path):
+    base = _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0)])
+    base["levels"][0].update({"retry_rate": 0.0, "truncated_rate": 0.0})
+    cand = _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0)])
+    cand["levels"][0].update({"retry_rate": 0.25, "truncated_rate": 0.05})
+    ok = gate.evaluate_gate(base, cand, max_retry_rate=0.5, max_truncated_rate=0.1)
+    assert ok["passed"] is True
+    assert ok["schema_version"] == "1.3"
+    assert ok["thresholds"]["max_retry_rate"] == 0.5
+    assert ok["thresholds"]["max_truncated_rate"] == 0.1
+    metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
+    assert {"retry_rate", "truncated_rate"} <= metrics
+    md = gate.render_markdown(ok)
+    assert "candidate retry rate <= 50.00%" in md
+    assert "candidate truncated rate <= 10.00%" in md
+    assert "| c=1 | retry rate | 0.00% | 25.00% | +25.00pp | 50.00% max | PASS |" in md
+    assert "| c=1 | truncated rate | 0.00% | 5.00% | +5.00pp | 10.00% max | PASS |" in md
+
+    bad = _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0)])
+    bad["levels"][0].update({"retry_rate": 0.75, "truncated_rate": 0.25})
+    res = gate.evaluate_gate(base, bad, max_retry_rate=0.5, max_truncated_rate=0.1)
+    assert res["passed"] is False
+    failed = {f["metric"] for f in res["failures"]}
+    assert {"retry_rate", "truncated_rate"} <= failed
+    md_bad = gate.render_markdown(res)
+    assert "retry rate: 75.00% > allowed 50.00%" in md_bad
+    assert "truncated rate: 25.00% > allowed 10.00%" in md_bad
+
+    legacy = _fake_run("tp1_cache_on", [_level(1, 100.0, 200.0)])
+    missing = gate.evaluate_gate(base, legacy, max_retry_rate=0.1, max_truncated_rate=0.1)
+    assert missing["passed"] is False
+    failed = {f["metric"] for f in missing["failures"]}
+    assert {"retry_rate", "truncated_rate"} <= failed
+    assert any("candidate retry_rate is missing" in f["detail"] for f in missing["failures"])
+    assert any("candidate truncated_rate is missing" in f["detail"] for f in missing["failures"])
+
+    base_path = tmp_path / "base.json"
+    cand_path = tmp_path / "cand.json"
+    base_path.write_text(json.dumps(base), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand), encoding="utf-8")
+    out_json = tmp_path / "gate.json"
+    rc = gate.main([
+        "--baseline", str(base_path), "--candidate", str(cand_path),
+        "--max-retry-rate", "0.5", "--max-truncated-rate", "0.1",
+        "--json-out", str(out_json),
+    ])
+    assert rc == 0
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["thresholds"]["max_retry_rate"] == 0.5
+    assert saved["thresholds"]["max_truncated_rate"] == 0.1
 
 
 def test_gate_stability_checks():

@@ -7,6 +7,7 @@ Compares a candidate run against a baseline at each common load level
   * TTFT p95 increase
   * TPOT p95 increase
   * candidate error rate ceiling
+  * optional candidate retry-rate and truncated-stream-rate ceilings
   * optional SLO attainment drop when both runs used --slo-ttft-ms/--slo-tpot-ms
   * optional soak stability checks when levels carry --bucket-seconds data:
     throughput drift, TTFT p95 drift, throughput CV, max bucket error rate,
@@ -39,6 +40,8 @@ METRIC_LABELS = {
     "ttft_p95_ms": "TTFT p95 ms",
     "tpot_p95_ms": "TPOT p95 ms",
     "error_rate": "error rate",
+    "retry_rate": "retry rate",
+    "truncated_rate": "truncated rate",
     "slo_attainment": "SLO attainment",
     "output_tps_drift_pct": "stability throughput drift",
     "ttft_p95_drift_pct": "stability TTFT p95 drift",
@@ -154,6 +157,8 @@ def evaluate_gate(
     max_ttft_increase_pct: float = 20.0,
     max_tpot_increase_pct: float = 20.0,
     max_error_rate: float = 0.01,
+    max_retry_rate: float | None = None,
+    max_truncated_rate: float | None = None,
     max_slo_drop_points: float | None = None,
     max_output_tps_drift_pct: float | None = 15.0,
     max_ttft_p95_drift_pct: float | None = 25.0,
@@ -265,6 +270,58 @@ def evaluate_gate(
             "error_rate", b_err, k_err, passed=err_pass, detail=err_detail,
             delta_pp=(k_err - b_err) * 100.0, threshold=max_error_rate,
         ))
+
+        # Retry rate: candidate absolute ceiling (optional). Missing field on
+        # an old candidate fails loudly when the threshold is enabled.
+        if max_retry_rate is not None:
+            b_retry_raw = b.get("retry_rate")
+            k_retry_raw = k.get("retry_rate")
+            b_retry = float(b_retry_raw) if isinstance(b_retry_raw, (int, float)) else None
+            if isinstance(k_retry_raw, (int, float)):
+                k_retry = float(k_retry_raw)
+                retry_pass = k_retry <= float(max_retry_rate)
+                retry_detail = (
+                    f"{k_retry * 100:.2f}% > allowed {max_retry_rate * 100:.2f}%"
+                    if not retry_pass
+                    else f"{k_retry * 100:.2f}% <= allowed {max_retry_rate * 100:.2f}%"
+                )
+                checks.append(_check(
+                    "retry_rate", b_retry, k_retry, passed=retry_pass, detail=retry_detail,
+                    delta_pp=(k_retry - b_retry) * 100.0 if b_retry is not None else None,
+                    threshold=max_retry_rate,
+                ))
+            else:
+                checks.append(_check(
+                    "retry_rate", b_retry, None, passed=False,
+                    detail="candidate retry_rate is missing (run bench.py v0.13+ to record retry metadata)",
+                    threshold=max_retry_rate,
+                ))
+
+        # Truncated-stream rate: candidate absolute ceiling (optional). Missing
+        # field on a pre-v0.14 candidate fails when the threshold is enabled.
+        if max_truncated_rate is not None:
+            b_trunc_raw = b.get("truncated_rate")
+            k_trunc_raw = k.get("truncated_rate")
+            b_trunc = float(b_trunc_raw) if isinstance(b_trunc_raw, (int, float)) else None
+            if isinstance(k_trunc_raw, (int, float)):
+                k_trunc = float(k_trunc_raw)
+                trunc_pass = k_trunc <= float(max_truncated_rate)
+                trunc_detail = (
+                    f"{k_trunc * 100:.2f}% > allowed {max_truncated_rate * 100:.2f}%"
+                    if not trunc_pass
+                    else f"{k_trunc * 100:.2f}% <= allowed {max_truncated_rate * 100:.2f}%"
+                )
+                checks.append(_check(
+                    "truncated_rate", b_trunc, k_trunc, passed=trunc_pass, detail=trunc_detail,
+                    delta_pp=(k_trunc - b_trunc) * 100.0 if b_trunc is not None else None,
+                    threshold=max_truncated_rate,
+                ))
+            else:
+                checks.append(_check(
+                    "truncated_rate", b_trunc, None, passed=False,
+                    detail="candidate truncated_rate is missing (run bench.py v0.14+ to track stream completion)",
+                    threshold=max_truncated_rate,
+                ))
 
         # SLO attainment: lower is worse (only if both runs reported SLO metrics).
         b_slo = b.get("slo_attainment")
@@ -485,6 +542,8 @@ def evaluate_gate(
         "max_ttft_increase_pct": max_ttft_increase_pct,
         "max_tpot_increase_pct": max_tpot_increase_pct,
         "max_error_rate": max_error_rate,
+        "max_retry_rate": max_retry_rate,
+        "max_truncated_rate": max_truncated_rate,
         "max_slo_drop_points": max_slo_drop_points,
         "max_output_tps_drift_pct": max_output_tps_drift_pct,
         "max_ttft_p95_drift_pct": max_ttft_p95_drift_pct,
@@ -497,7 +556,7 @@ def evaluate_gate(
         "allow_missing": allow_missing,
     }
     return {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "baseline": {
             "path": baseline_path,
             "tag": base_run.get("tag"),
@@ -524,7 +583,10 @@ def evaluate_gate(
 def _fmt_value(metric: str, value: Any) -> str:
     if not isinstance(value, (int, float)):
         return "n/a"
-    if metric in ("error_rate", "slo_attainment", "stability_max_error_rate", "stability_slo_attainment_min"):
+    if metric in (
+        "error_rate", "retry_rate", "truncated_rate", "slo_attainment",
+        "stability_max_error_rate", "stability_slo_attainment_min",
+    ):
         return f"{value * 100:.2f}%"
     if metric in ("server_prefix_cache_hit_rate", "server_kv_cache_usage_max"):
         return f"{value * 100:.1f}%"
@@ -539,7 +601,8 @@ def _fmt_value(metric: str, value: Any) -> str:
 
 def _fmt_delta(metric: str, ch: dict[str, Any]) -> str:
     if metric in (
-        "error_rate", "slo_attainment", "output_tps_drift_pct", "ttft_p95_drift_pct",
+        "error_rate", "retry_rate", "truncated_rate", "slo_attainment",
+        "output_tps_drift_pct", "ttft_p95_drift_pct",
         "output_tps_cv_pct", "stability_max_error_rate", "stability_slo_attainment_min",
         "server_prefix_cache_hit_rate", "server_kv_cache_usage_max",
     ):
@@ -560,7 +623,7 @@ def _fmt_threshold(metric: str, threshold: Any) -> str:
         return f"drop <= {threshold:.1f}%"
     if metric in ("ttft_p95_ms", "tpot_p95_ms"):
         return f"increase <= {threshold:.1f}%"
-    if metric == "error_rate":
+    if metric in ("error_rate", "retry_rate", "truncated_rate"):
         return f"{threshold * 100:.2f}% max"
     if metric == "slo_attainment":
         return f"drop <= {threshold:.1f}pp"
@@ -601,6 +664,10 @@ def render_markdown(result: dict[str, Any]) -> str:
             f"candidate error rate <= {th['max_error_rate'] * 100:.2f}%"
         ),
     ]
+    if th.get("max_retry_rate") is not None:
+        lines[-1] += f"; candidate retry rate <= {th['max_retry_rate'] * 100:.2f}%"
+    if th.get("max_truncated_rate") is not None:
+        lines[-1] += f"; candidate truncated rate <= {th['max_truncated_rate'] * 100:.2f}%"
     if th.get("max_slo_drop_points") is not None:
         lines[-1] += f"; SLO attainment drop <= {th['max_slo_drop_points']:.1f}pp"
     if th.get("max_output_tps_drift_pct") is not None:
@@ -659,6 +726,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-ttft-increase-pct", type=float, default=20.0)
     ap.add_argument("--max-tpot-increase-pct", type=float, default=20.0)
     ap.add_argument("--max-error-rate", type=float, default=0.01)
+    ap.add_argument("--max-retry-rate", type=float, default=None,
+                    help="optional max fraction of candidate requests that retried (0-1)")
+    ap.add_argument("--max-truncated-rate", type=float, default=None,
+                    help="optional max fraction of candidate requests with truncated streams (0-1)")
     ap.add_argument("--max-slo-drop-points", type=float, default=None,
                     help="optional max SLO attainment drop in percentage points (requires SLO-enabled runs)")
     ap.add_argument("--max-output-tps-drift-pct", type=float, default=15.0,
@@ -697,6 +768,8 @@ def main(argv: list[str] | None = None) -> int:
         max_ttft_increase_pct=args.max_ttft_increase_pct,
         max_tpot_increase_pct=args.max_tpot_increase_pct,
         max_error_rate=args.max_error_rate,
+        max_retry_rate=args.max_retry_rate,
+        max_truncated_rate=args.max_truncated_rate,
         max_slo_drop_points=args.max_slo_drop_points,
         max_output_tps_drift_pct=args.max_output_tps_drift_pct,
         max_ttft_p95_drift_pct=args.max_ttft_p95_drift_pct,
