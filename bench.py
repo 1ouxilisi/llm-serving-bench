@@ -36,8 +36,10 @@ Notes:
     tool/function-calling workload (streamed tool_calls deltas count as first token);
     optional "tool_results" (tool name -> string content) feeds canned tool outputs
     back when --max-tool-rounds > 1, turning the request into a multi-round tool loop
-    (assistant tool_calls -> role=tool message -> final answer). Requests cycle through
-    the file in order.
+    (assistant tool_calls -> role=tool message -> final answer); optional "tool_delays"
+    (tool name -> milliseconds) plus --tool-delay-ms simulate tool execution time between
+    rounds (parallel calls in one assistant turn take the max delay). Requests cycle
+    through the file in order.
   * --metrics-url optionally scrapes a Prometheus endpoint (e.g. vLLM /metrics)
     before, during and after each level to report server-side token rates,
     prefix-cache hit rate, queue depth and KV-cache usage.
@@ -61,7 +63,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.8"
+SCHEMA_VERSION = "2.9"
 DEFAULT_TOOL_RESULT = '{"ok":true}'
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
@@ -128,6 +130,8 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
     (string or object; requires "tools") turn the record into a tool-calling request.
     Optional "tool_results" (object mapping tool name -> string content; requires
     "tools") supplies canned tool outputs for --max-tool-rounds > 1 loops.
+    Optional "tool_delays" (object mapping tool name -> non-negative ms; requires
+    "tools") simulates tool execution latency between tool-loop rounds.
     Optional "id" is kept for tracing only.
 
     Returns (records, metadata). Raises ValueError with line number on bad input.
@@ -214,6 +218,18 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
                 if not isinstance(tool_content, str):
                     raise ValueError(f"{p.name}:{line_no}: 'tool_results[{tool_name!r}]' must be a string")
             rec["tool_results"] = raw_results
+        raw_delays = obj.get("tool_delays")
+        if raw_delays is not None:
+            if "tools" not in rec:
+                raise ValueError(f"{p.name}:{line_no}: 'tool_delays' requires 'tools'")
+            if not isinstance(raw_delays, dict):
+                raise ValueError(f"{p.name}:{line_no}: 'tool_delays' must be an object mapping tool name to milliseconds")
+            for tool_name, delay_ms in raw_delays.items():
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    raise ValueError(f"{p.name}:{line_no}: 'tool_delays' keys must be non-empty strings")
+                if isinstance(delay_ms, bool) or not isinstance(delay_ms, (int, float)) or delay_ms < 0:
+                    raise ValueError(f"{p.name}:{line_no}: 'tool_delays[{tool_name!r}]' must be a non-negative number")
+            rec["tool_delays"] = raw_delays
         if isinstance(obj.get("id"), (str, int)):
             rec["id"] = str(obj["id"])
         records.append(rec)
@@ -230,6 +246,7 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
         "max_tokens_overrides": sum(1 for r in records if "max_tokens" in r),
         "tool_records": sum(1 for r in records if "tools" in r),
         "tool_result_records": sum(1 for r in records if "tool_results" in r),
+        "tool_delay_records": sum(1 for r in records if "tool_delays" in r),
     }
     return records, meta
 
@@ -238,7 +255,7 @@ def request_for_index(args: argparse.Namespace, request_index: int) -> dict[str,
     """Return the request spec for one request index.
 
     Keys: ``prompt``, ``messages``, ``max_tokens``, ``tools``, ``tool_choice``,
-    ``tool_results``.
+    ``tool_results``, ``tool_delays``.
     Dataset replay (args.prompt_records) cycles through records in order, carrying
     that record's optional tools/tool_choice/tool_results; otherwise a synthetic
     single-turn prompt is generated with the existing prompt settings (no tools).
@@ -253,6 +270,7 @@ def request_for_index(args: argparse.Namespace, request_index: int) -> dict[str,
             "tools": rec.get("tools"),
             "tool_choice": rec.get("tool_choice"),
             "tool_results": rec.get("tool_results"),
+            "tool_delays": rec.get("tool_delays"),
         }
     prompt = make_prompt(
         args.input_tokens,
@@ -268,6 +286,7 @@ def request_for_index(args: argparse.Namespace, request_index: int) -> dict[str,
         "tools": None,
         "tool_choice": None,
         "tool_results": None,
+        "tool_delays": None,
     }
 
 
@@ -442,6 +461,30 @@ async def _stream_round(
         }
 
 
+def _tool_round_wait_ms(
+    tool_calls: dict[int, dict[str, Any]],
+    tool_delays: dict[str, float] | None,
+    default_delay_ms: float,
+) -> float:
+    """Return the simulated wait for one assistant turn's tool calls.
+
+    Calls in the same assistant message are treated as executed in parallel, so
+    the round waits for the slowest call. Unknown tools fall back to
+    ``default_delay_ms``; explicit record delays override the CLI default.
+    """
+    delays_map = tool_delays if isinstance(tool_delays, dict) else {}
+    default_delay = max(0.0, float(default_delay_ms or 0.0))
+    round_delays: list[float] = []
+    for call in tool_calls.values():
+        call_name = (call or {}).get("name") or "tool"
+        raw_delay = delays_map.get(call_name)
+        if isinstance(raw_delay, (int, float)) and not isinstance(raw_delay, bool):
+            round_delays.append(max(0.0, float(raw_delay)))
+        else:
+            round_delays.append(default_delay)
+    return max(round_delays) if round_delays else 0.0
+
+
 async def one_request(
     session: aiohttp.ClientSession,
     base_url: str,
@@ -455,6 +498,8 @@ async def one_request(
     tools: list[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
     tool_results: dict[str, str] | None = None,
+    tool_delays: dict[str, float] | None = None,
+    tool_delay_ms: float = 0.0,
     max_tool_rounds: int = 1,
 ) -> dict[str, Any]:
     """Run one prompt, optionally following a multi-round tool-calling loop.
@@ -465,18 +510,23 @@ async def one_request(
     then the request is resent until a non-tool response or the round cap.
     ``ttft_ms`` stays the first token across rounds, ``latency_ms`` is end to end,
     ``tokens`` sums completion tokens across rounds and ``rounds`` counts HTTP
-    requests sent.
+    requests sent. Between rounds, each tool call sleeps for its configured delay
+    (record-level ``tool_delays[name]`` else ``tool_delay_ms``); parallel calls in
+    one assistant turn take the max delay. ``tool_wait_ms`` accumulates those
+    simulated tool waits and ``model_latency_ms`` / ``model_tpot_ms`` exclude them.
     """
     url = chat_completions_url(base_url)
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.8"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.9"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
     max_rounds = max(1, int(max_tool_rounds or 1))
     results_map = tool_results if isinstance(tool_results, dict) else {}
+    delays_map = tool_delays if isinstance(tool_delays, dict) else {}
+    default_delay_ms = max(0.0, float(tool_delay_ms or 0.0))
     t0 = time.perf_counter()
     ttft_ms: float | None = None
     total_tokens = 0
@@ -485,6 +535,7 @@ async def one_request(
     total_tool_calls = 0
     finish_reason: str | None = None
     rounds = 0
+    tool_wait_ms = 0.0
     for round_idx in range(1, max_rounds + 1):
         payload: dict[str, Any] = {
             "model": model,
@@ -506,6 +557,7 @@ async def one_request(
                 "err": res["err"],
                 "latency_ms": res["latency_ms"],
                 "rounds": rounds,
+                "tool_wait_ms": round(tool_wait_ms, 1),
             }
         if res["usage_tokens"] is not None:
             total_tokens += int(res["usage_tokens"])
@@ -521,6 +573,10 @@ async def one_request(
         total_tool_calls += len(tool_acc)
         if not tool_acc or round_idx >= max_rounds:
             break
+        round_wait_ms = _tool_round_wait_ms(tool_acc, delays_map, default_delay_ms)
+        if round_wait_ms > 0:
+            await asyncio.sleep(round_wait_ms / 1000.0)
+            tool_wait_ms += round_wait_ms
         assistant_calls: list[dict[str, Any]] = []
         tool_messages: list[dict[str, Any]] = []
         for idx, call in sorted(tool_acc.items()):
@@ -545,14 +601,21 @@ async def one_request(
     total = time.perf_counter() - t0
     if ttft_ms is None:  # defensive: successful rounds always set ttft_ms
         return {"ok": False, "err": "no content or tool calls streamed",
-                "latency_ms": total * 1000.0, "rounds": rounds}
+                "latency_ms": total * 1000.0, "rounds": rounds,
+                "tool_wait_ms": round(tool_wait_ms, 1)}
     toks = total_tokens
+    latency_ms = total * 1000.0
     tpot = (total - ttft_ms / 1000.0) / max(1, toks - 1) if toks > 1 else 0.0
+    model_latency_s = max(0.0, total - tool_wait_ms / 1000.0)
+    model_tpot = (model_latency_s - ttft_ms / 1000.0) / max(1, toks - 1) if toks > 1 else 0.0
     return {
         "ok": True,
         "ttft_ms": ttft_ms,
         "tpot_ms": tpot * 1000.0,
-        "latency_ms": total * 1000.0,
+        "model_tpot_ms": model_tpot * 1000.0,
+        "latency_ms": latency_ms,
+        "model_latency_ms": max(0.0, latency_ms - tool_wait_ms),
+        "tool_wait_ms": round(tool_wait_ms, 1),
         "tokens": toks,
         "prompt_tokens": prompt_tokens,
         "token_source": "usage" if all_usage else "chunks",
@@ -922,6 +985,9 @@ def summarize_level(
     tool_calls_total = sum(int(r.get("tool_calls", 0) or 0) for r in ok)
     tool_requests = sum(1 for r in ok if int(r.get("tool_calls", 0) or 0) > 0)
     rounds_vals = [max(1, int(r.get("rounds", 1) or 1)) for r in ok]
+    tool_waits = [float(r.get("tool_wait_ms", 0.0) or 0.0) for r in ok]
+    model_lats = [float(r.get("model_latency_ms", r.get("latency_ms", 0.0)) or 0.0) for r in ok]
+    model_tpots = [float(r["model_tpot_ms"]) for r in ok if r.get("model_tpot_ms") is not None]
     loop_requests = sum(1 for v in rounds_vals if v > 1)
     ttft_limit = float(slo_ttft_ms) if slo_ttft_ms and slo_ttft_ms > 0 else None
     tpot_limit = float(slo_tpot_ms) if slo_tpot_ms and slo_tpot_ms > 0 else None
@@ -974,6 +1040,9 @@ def summarize_level(
         "avg_tool_calls": round(tool_calls_total / len(ok), 2) if ok else 0.0,
         "tool_loop_requests": loop_requests,
         "avg_rounds": round(sum(rounds_vals) / len(rounds_vals), 2) if rounds_vals else 0.0,
+        "avg_tool_wait_ms": round(sum(tool_waits) / len(ok), 1) if ok else 0.0,
+        "avg_model_latency_ms": round(sum(model_lats) / len(ok), 1) if ok else 0.0,
+        "avg_model_tpot_ms": round(sum(model_tpots) / len(model_tpots), 2) if model_tpots else None,
     }
     if load_mode == "open":
         level.update({
@@ -1163,6 +1232,8 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
                     tools=spec["tools"],
                     tool_choice=spec["tool_choice"],
                     tool_results=spec["tool_results"],
+                    tool_delays=spec.get("tool_delays"),
+                    tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
                 )
                 r["started_s"] = round(start_rel, 4)
@@ -1225,6 +1296,8 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
                     tools=spec["tools"],
                     tool_choice=spec["tool_choice"],
                     tool_results=spec["tool_results"],
+                    tool_delays=spec.get("tool_delays"),
+                    tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
                 )
                 r["started_s"] = round(start_rel, 4)
@@ -1308,6 +1381,8 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
                     tools=spec["tools"],
                     tool_choice=spec["tool_choice"],
                     tool_results=spec["tool_results"],
+                    tool_delays=spec.get("tool_delays"),
+                    tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
                 )
                 r["started_s"] = round(start_rel, 4)
@@ -1425,12 +1500,14 @@ async def run(args: argparse.Namespace) -> int:
             warm_tools = warm_spec["tools"]
             warm_tool_choice = warm_spec["tool_choice"]
             warm_tool_results = warm_spec["tool_results"]
+            warm_tool_delays = warm_spec.get("tool_delays")
         else:
             warm_prompt = make_prompt(64, seed=args.seed, mode="shared", style=args.prompt_style)
             warm_messages = None
             warm_tools = None
             warm_tool_choice = None
             warm_tool_results = None
+            warm_tool_delays = None
         async with aiohttp.ClientSession() as session:
             for _ in range(args.warmup):
                 await one_request(
@@ -1445,6 +1522,8 @@ async def run(args: argparse.Namespace) -> int:
                     tools=warm_tools,
                     tool_choice=warm_tool_choice,
                     tool_results=warm_tool_results,
+                    tool_delays=warm_tool_delays,
+                    tool_delay_ms=0.0,
                     max_tool_rounds=getattr(args, "max_tool_rounds", 1),
                 )
 
@@ -1458,6 +1537,7 @@ async def run(args: argparse.Namespace) -> int:
         "prompt_style": args.prompt_style,
         "prompt_file": prompt_meta,
         "max_tool_rounds": int(getattr(args, "max_tool_rounds", 1)),
+        "tool_delay_ms": float(getattr(args, "tool_delay_ms", 0.0) or 0.0) or None,
         "input_tokens_approx": args.input_tokens,
         "output_tokens": args.output_tokens,
         "num_prompts": args.num_prompts if load_mode == "closed" and soak_seconds <= 0 else None,
@@ -1559,6 +1639,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="JSONL workload to replay (single-turn 'prompt', multi-turn 'messages', optional 'tools'/'tool_choice'/'tool_results')")
     ap.add_argument("--max-tool-rounds", type=int, default=1,
                     help="max chat-completion rounds per prompt when the server returns tool_calls; >1 feeds canned tool results back and continues (default 1: single request)")
+    ap.add_argument("--tool-delay-ms", type=float, default=0.0,
+                    help="simulated tool execution delay in ms between tool-loop rounds when record has no tool_delays entry (default 0)")
     ap.add_argument("--slo-ttft-ms", type=float, default=0.0,
                     help="optional TTFT SLO in ms; 0 disables SLO/goodput reporting")
     ap.add_argument("--slo-tpot-ms", type=float, default=0.0,
@@ -1596,6 +1678,8 @@ def main() -> int:
         raise SystemExit("--timeout must be > 0")
     if args.max_tool_rounds < 1:
         raise SystemExit("--max-tool-rounds must be >= 1")
+    if args.tool_delay_ms < 0:
+        raise SystemExit("--tool-delay-ms must be >= 0")
     if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0:
         raise SystemExit("--slo-ttft-ms and --slo-tpot-ms must be >= 0 (0 disables)")
     args.prompt_records = None
