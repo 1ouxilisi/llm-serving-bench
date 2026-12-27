@@ -79,6 +79,17 @@ jobs:
           PORT: "18005"
           RESULTS_DIR: results/mock-ci-tool-loop
 
+      - name: Run tool-delay tool-loop mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          PROMPT_FILE: examples/tool_loop_delay_sample.jsonl
+          MAX_TOOL_ROUNDS: "2"
+          TOOL_DELAY_MS: "10"
+          NUM_PROMPTS: "4"
+          PORT: "18006"
+          RESULTS_DIR: results/mock-ci-tool-delay
+
       - name: Run closed-loop soak mock smoke test
         run: bash run_all.sh
         env:
