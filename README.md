@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/github/license/1ouxilisi/llm-serving-bench)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 
-面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，支持**闭环并发**、**开环到达率**、**持续压测（soak）与时间序列稳定性分桶**，可用 **JSONL 自定义流量回放（单轮/多轮对话）**，并比较 **TP scaling × prefix caching × 并发/请求率曲线**；支持 **SLO goodput**、**vLLM Prometheus 服务端指标采样** 与 **基线回归 + 稳定性门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、目标 RPS 下能不能达标、真实流量下的延迟如何、长时间跑会不会退化、这次改动有没有退化、服务端 KV cache / 队列 / 前缀缓存命中如何”。
+面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，支持**闭环并发**、**开环到达率**、**持续压测（soak）与时间序列稳定性分桶**，可用 **JSONL 自定义流量回放（单轮/多轮对话）**，并比较 **TP scaling × prefix caching × 并发/请求率曲线**；支持 **SLO goodput**、**vLLM Prometheus 服务端指标采样（档级汇总 + 逐桶对齐）** 与 **基线回归 + 稳定性 + 服务端门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、目标 RPS 下能不能达标、真实流量下的延迟如何、长时间跑会不会退化、这次改动有没有退化、服务端 KV cache / 队列 / 前缀缓存命中如何、每个时间桶里服务端 token 速率和队列怎么变”。
 
-当前版本：**v0.7.0**（2026-12-27）。在 v0.6.0 的闭环 soak 与时间序列分桶基础上，新增可选的 **vLLM Prometheus 服务端指标采样**（`--metrics-url` / `--metrics-interval`，采集 token 速率、队列、KV cache、前缀缓存命中与抢占计数）与 **soak 稳定性门禁**（`gate.py` 检查吞吐漂移、TTFT p95 漂移、吞吐 CV、最大桶错误率与可选最低桶 SLO 达成率），schema 升至 2.5。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+当前版本：**v0.8.0**（2026-12-27）。在 v0.7.0 的档级服务端指标与 soak 稳定性门禁基础上，新增**服务端指标逐桶对齐**（`--metrics-url` + `--bucket-seconds` 时输出 `server_series`，与客户端请求分桶同宽）和**可选服务端门禁**（前缀缓存命中率下限、峰值 KV cache 上限、抢占计数上限），gate schema 升至 1.2，bench schema 升至 2.6。无 GPU 的云主机已完成 mock 干跑；本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
 
 ## 核心结论（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct）
 
@@ -114,6 +114,24 @@ python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruc
 - `ttft_p95_drift_pct` 不得高于 `--max-ttft-p95-drift-pct`（默认 `25%`）。
 - 可选 `--max-output-tps-cv-pct` 限制桶间吞吐 CV；`--max-stability-error-rate`（默认 `0.01`）限制任意桶错误率；可选 `--min-stability-slo-attainment` 限制最差桶 SLO 达成率。
 - 没有 `stability` 数据的普通短测或旧结果自动跳过这些检查，已有门禁参数与退出码语义不变（通过 `0`、回归 `2`、输入错误 `1`）；Markdown 报告与 JSON 的 `thresholds`/`failures` 会包含稳定性项。
+
+## 服务端指标逐桶对齐与服务端门禁（v0.8.0）
+
+`--metrics-url` 与 `--bucket-seconds` 同时开启时，`bench.py` 会把 Prometheus 快照按与请求时间序列相同的桶宽切桶，输出 `levels[].server_series`，用于回答“每个桶里服务端实际推理了多少 token、队列 / KV cache 是否在某个桶冲高、抢占是否集中发生”。
+
+```bash
+python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+  --concurrency 4 --soak-seconds 300 --bucket-seconds 10 \
+  --metrics-url http://127.0.0.1:8000/metrics --metrics-interval 2 \
+  --tag soak_tp1_cache_on --out results/soak_tp1_cache_on.json
+```
+
+- 分桶规则：快照按 `t_s` 归入 `[k*B, (k+1)*B)`，结束时刻的最后一个快照夹入末尾桶；每桶包含 `bucket`、`start_s`、`end_s`、`duration_s`、`partial`、`samples`、`counters`、`rates`、`prefix_cache_hit_rate`、`gauges`（min/mean/max/last），并输出 `bucket_seconds` 与 `samples_total`。
+- Counter 差值用“上一桶最后一个快照”作基线（首桶用桶内首个快照）；遇到空桶不跨桶累计，下一个非空桶改用桶内首末快照。`rates` 用参与差值的两个快照实际时间跨度归一化（末尾 `partial` 桶不会因桶宽很短而虚高），`samples_total` 等于 `server_metrics.samples`。
+- `analyze.py` 追加第 8 节 `Server metrics time series (vLLM Prometheus)`：每档一行概览 + 每桶明细（prompt/gen tok/s、req/s、cache hit、preemptions、KV cache max、running max、waiting max），超过 60 桶只省略 Markdown 明细；`summary.json` 的 run 增加 `server_time_series`。建议 `--metrics-interval` 不大于 `--bucket-seconds`，否则部分桶没有采样（`samples=0`，指标为 `n/a`）。
+- `gate.py`（gate JSON schema `1.2`）新增可选服务端阈值，默认不启用、不影响旧行为：`--min-prefix-cache-hit-rate`（0–1）、`--max-kv-cache-usage`（0–1，按峰值）与 `--max-preemptions`（档内抢占计数上限）。启用任一阈值而候选档没有 `server_metrics` 时记 `server_metrics` 失败；对应指标为 null（服务端未暴露）也判失败。`thresholds` 与 Markdown 报告同步展示。
+- CI 门禁冒烟追加 `--min-prefix-cache-hit-rate 0 --max-kv-cache-usage 0.5`；mock 的 prefix cache hit 恒为 0%、KV cache 峰值 0.25。
+- `bench.py` schema 升至 `2.6`；测试 34 项：新增分桶对齐（首桶 / 跨桶基线 / 空桶 / partial 桶）、报告第 8 节与 summary、gate 服务端通过 / 失败 / 缺指标，soak mock 端到端校验 `server_series`。
 
 ## 自定义流量回放（JSONL，多轮对话）（v0.5.0）
 
@@ -301,9 +319,9 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `PROMPT_STYLE` | 真实 `instruct`；mock `words` | `words` 或 `instruct` |
 | `PROMPT_FILE` | 空 | 可选 JSONL 流量回放路径（如 `examples/replay_sample.jsonl`）；设置后覆盖合成 prompt 构造 |
 | `SOAK_SECONDS` | `0` | closed 模式下 > 0 时启用持续压测（替代 `NUM_PROMPTS`） |
-| `BUCKET_SECONDS` | `0` | > 0 时启用时间序列分桶与稳定性统计（closed/open 均可用） |
+| `BUCKET_SECONDS` | `0` | > 0 时启用时间序列分桶与稳定性统计（closed/open 均可用）；同时启用 `METRICS_URL` 时一并产出 `server_series` |
 | `METRICS_URL` | 空 | 可选 Prometheus `/metrics` 地址（如 `http://127.0.0.1:8000/metrics`），透传 `--metrics-url` |
-| `METRICS_INTERVAL` | `1` | 压测期间 Prometheus 抓取间隔秒数 |
+| `METRICS_INTERVAL` | `1` | 压测期间 Prometheus 抓取间隔秒数；要逐桶对齐时建议不大于 `BUCKET_SECONDS` |
 | `WARMUP` / `COOLDOWN` | `2` / `0` | 预热次数 / 档间冷却秒数 |
 | `GPU_MEM_UTIL` / `MAXBATCH` / `MAX_MODEL_LEN` | `0.90` / `8192` / `4096` | vLLM 启动参数 |
 | `VLLM_IMAGE` | `vllm/vllm-openai:latest` | vLLM 镜像 |
@@ -327,11 +345,11 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `LICENSE` | MIT 许可证 |
 | `CHANGELOG.md` | 版本变更与实测摘要 |
 | `Makefile` | 快捷命令：`make test` / `make mock` / `make mock-open` / `make mock-replay` / `make mock-soak` / `make gate BASELINE=... CANDIDATE=...` / `make dry-run` |
-| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + closed/open/replay/soak（含服务端 metrics）mock 矩阵 + 门禁冒烟 |
+| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + closed/open/replay/soak（含服务端 metrics 与逐桶对齐）mock 矩阵 + 门禁冒烟（含服务端阈值） |
 | `serve.sh` | Docker 起 vLLM；支持 TP / cache / GPUs / 启动参数 / `--dry-run`，等待 `/health` 并打印日志诊断 |
-| `bench.py` | 异步流式压测；closed 并发与持续压测、open 到达率（constant/Poisson）、JSONL 单轮/多轮流量回放、时间序列分桶与稳定性统计、可选 Prometheus 服务端指标采样、TTFT/TPOT、吞吐、错误率、可选 SLO/goodput、原子写 JSON（schema 2.5） |
-| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线、开环请求率表、数据集回放标注、时间序列 soak 稳定性表、服务端 Prometheus 指标表、按 tag 去重保留最新 |
-| `gate.py` | 基线 vs 候选回归门禁：按并发档或请求率档比较吞吐跌幅、TTFT/TPOT p95 涨幅、错误率与 SLO 达成率阈值；候选带 soak stability 时追加吞吐漂移、TTFT p95 漂移、吞吐 CV、桶错误率与最低桶 SLO 检查，输出 Markdown/JSON 并以退出码判定 |
+| `bench.py` | 异步流式压测；closed 并发与持续压测、open 到达率（constant/Poisson）、JSONL 单轮/多轮流量回放、时间序列分桶与稳定性统计、可选 Prometheus 服务端指标采样（档级汇总 + `server_series` 逐桶对齐）、TTFT/TPOT、吞吐、错误率、可选 SLO/goodput、原子写 JSON（schema 2.6） |
+| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线、开环请求率表、数据集回放标注、时间序列 soak 稳定性表、服务端 Prometheus 档级指标表与逐桶时间序列表、按 tag 去重保留最新 |
+| `gate.py` | 基线 vs 候选回归门禁：按并发档或请求率档比较吞吐跌幅、TTFT/TPOT p95 涨幅、错误率与 SLO 达成率阈值；候选带 soak stability 时追加吞吐漂移、TTFT p95 漂移、吞吐 CV、桶错误率与最低桶 SLO 检查；可选服务端阈值（前缀缓存命中率下限、峰值 KV cache 上限、抢占计数上限），输出 Markdown/JSON 并以退出码判定 |
 | `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；`LOAD_MODE=closed|open` 切换负载模型，自动清理容器/子进程并生成报告；可选自动回归门禁 |
 | `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`，以及 vLLM 风格 `/metrics`） |
 | `tools/wait_gpu_and_bench.ps1` | 等待本机安全回归结束 + GPU 空闲，卸载 Ollama，自动跑独占 vLLM 压测并写报告（需连续 5 分钟无 runner） |
@@ -339,16 +357,16 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `tools/run_vllm_cudagraph.ps1` | 干净窗口一次性跑默认 CUDA Graph vLLM 压测并生成报告 |
 | `tools/run_local_matrix.ps1` | 本地单卡可复用矩阵：等待安静窗口，跑 instruct prompt 的 cache on/off（`tp1_cache_on`/`tp1_cache_off`），支持 `-PromptMode shared|varied`、`-SloTtftMs`/`-SloTpotMs`、可加 `-IncludeOllama`；被抢占自动放弃本次数据 |
 | `examples/replay_sample.jsonl` | 4 条示例流量（2 条单轮 prompt + 2 条带 `max_tokens` 覆盖的多轮 `messages`），用于 `make mock-replay` 与 CI |
-| `tests/test_bench.py` | 31 项测试：分位数、prompt 两种风格、JSONL 流量加载与循环选取、SLO/goodput、开环到达计划与汇总、时间序列分桶/漂移/部分桶处理、Prometheus 解析与服务端指标汇总、报告 SLO/开环/数据集/时间序列/服务端指标标注、gate 通过/回归/缺失档位（closed & open）/稳定性项、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open/replay/soak（含 metrics）mock 端到端 |
+| `tests/test_bench.py` | 34 项测试：分位数、prompt 两种风格、JSONL 流量加载与循环选取、SLO/goodput、开环到达计划与汇总、时间序列分桶/漂移/部分桶处理、Prometheus 解析与服务端指标汇总、服务端逐桶对齐（首桶/跨桶/空桶/partial）、报告 SLO/开环/数据集/时间序列/服务端指标/服务端逐桶标注、gate 通过/回归/缺失档位（closed & open）/稳定性项/服务端阈值、dry-run（TP=2 cache off、TP=4 cache on）、shell 语法、closed/open/replay/soak（含 metrics 与 server_series）mock 端到端 |
 
 ## 验证
 
 ```bash
-python3 -m pytest -q tests    # Linux/WSL: 31 passed；Windows: 28 passed, 3 skipped（POSIX bash 相关）
+python3 -m pytest -q tests    # Linux/WSL: 34 passed（Windows 上 3 项 bash 测试会 skip，未实测）
 MOCK=1 bash run_all.sh        # closed mock 4 个点，0 失败
 make mock-open                # open-loop mock 4 个点，0 失败，生成 results/mock-open/report.md
 make mock-replay              # JSONL 流量回放 mock 4 个点，0 失败，生成 results/mock-replay/report.md
-make mock-soak                # 持续压测 + 时间序列 + Prometheus 服务端指标 mock 矩阵，0 失败，生成 results/mock-soak/report.md
+make mock-soak                # 持续压测 + 时间序列 + Prometheus 服务端指标（含逐桶 server_series）mock 矩阵，0 失败，生成 results/mock-soak/report.md
 python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Makefile 快捷跑
 ```
 
@@ -363,5 +381,5 @@ python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Ma
 - `gate.py` 只接受 `bench.py` 原始 JSON（不是 `summary.json`）；闭环按并发档、开环按目标请求率档位比较共有档位。做门禁时基线/候选必须保持相同模型、负载模式、prompt 参数与档位配置，否则差异不可归因。
 - 开环模式不设客户端并发上限，也不是带 ramp-up 的持续压测：目标 RPS 超出服务容量时 in-flight 会持续堆积，`avg_in_flight`/`peak_in_flight` 可用来判断是否过载；`wall_s` 包含窗口结束后的在途请求排空时间。客户端调度本身受 Python 事件循环与机器负载影响，结果用于容量/回归参考而非硬件精确基准。
 - 时间序列按请求完成时间分桶：`output_tps`/`rps` 为桶内完成请求的吞吐/请求率（按桶实际时长归一化）；长输出请求的延迟会落在完成桶而不是发起桶。稳定性统计只使用完整非空桶，末尾 `partial` 桶只展示不参与 CV/漂移；桶内样本很少时 p95 波动大，长 soak 建议桶宽 ≥ 10s。
-- 客户端 soak 指标不含 GPU 显存/温度/进程 RSS；`--metrics-url` 可补充 vLLM 服务端 Prometheus 指标（队列、KV cache、前缀缓存命中、抢占计数、服务端 token 速率），但采样是每档级别而非逐桶，且依赖服务端实际暴露的指标名与 vLLM 版本（未识别时会在 `server_metrics.warnings` 中提示）。
+- 客户端 soak 指标不含 GPU 显存/温度/进程 RSS；`--metrics-url` 可补充 vLLM 服务端 Prometheus 指标（队列、KV cache、前缀缓存命中、抢占计数、服务端 token 速率）：档级汇总在 `server_metrics`，同时开启 `--bucket-seconds` 时额外输出 `server_series` 逐桶对齐。逐桶值由抓取快照时间戳近似对齐（建议 `--metrics-interval ≤ --bucket-seconds`），某桶无采样时指标为 null/n/a；指标识别依赖服务端实际暴露的指标名与 vLLM 版本（未识别时会在 `server_metrics.warnings` 中提示）。
 - SLO 阈值因业务而异：`--slo-ttft-ms`/`--slo-tpot-ms` 默认关闭（0），未启用时报告不显示 SLO 列；`slo_attainment` 的分母包含失败请求。
