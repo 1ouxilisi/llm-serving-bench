@@ -80,7 +80,7 @@ def _open_level(rate: float, tps: float, ttft: float, n: int = 8, fail: int = 0,
 def _fake_open_run(tag: str, levels: list[dict]) -> dict:
     d = _fake_run(tag, levels)
     d.update({
-        "schema_version": "2.7", "load_mode": "open", "num_prompts": None,
+        "schema_version": "2.8", "load_mode": "open", "num_prompts": None,
         "request_rates": [float(lv["request_rate_rps"]) for lv in levels],
         "duration_s": 2.0, "arrival_process": "constant",
     })
@@ -255,7 +255,7 @@ def test_summarize_level_tool_call_metrics():
 def test_report_tool_call_column_and_dataset_meta():
     run = _fake_run("tool_tp1_cache_on", [_level(1, 100.0, 200.0)])
     run.update({
-        "schema_version": "2.7", "prompt_mode": "dataset",
+        "schema_version": "2.8", "prompt_mode": "dataset",
         "prompt_file": {"type": "jsonl", "name": "tools.jsonl", "sha256": "0" * 64,
                         "records": 2, "multi_turn_records": 1, "max_tokens_overrides": 1,
                         "tool_records": 2},
@@ -277,7 +277,7 @@ def test_report_tool_call_column_and_dataset_meta():
 def test_report_dataset_replay_metadata():
     run = _fake_run("replay_tp1_cache_on", [_level(1, 100.0, 200.0)])
     run.update({
-        "schema_version": "2.7", "prompt_mode": "dataset",
+        "schema_version": "2.8", "prompt_mode": "dataset",
         "prompt_file": {"type": "jsonl", "name": "w.jsonl", "sha256": "0" * 64,
                         "records": 4, "multi_turn_records": 2, "max_tokens_overrides": 2},
     })
@@ -357,7 +357,7 @@ def test_report_timeseries_section_and_summary():
             "error_buckets": 1, "max_error_rate": 0.25, "slo_attainment_min": 0.75,
         },
     })
-    run.update({"schema_version": "2.7", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    run.update({"schema_version": "2.8", "soak_seconds": 2.0, "bucket_seconds": 1.0})
     report, summary = analyze.build_report([run])
     assert "## 6. Time-series stability (soak)" in report
     assert "### Time series: soak_tp1_cache_on c=1" in report
@@ -434,7 +434,7 @@ unrelated_metric_total 999
 
 def test_report_server_metrics_section_and_summary():
     run = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
-    run.update({"schema_version": "2.7", "soak_seconds": 2.0, "bucket_seconds": 1.0,
+    run.update({"schema_version": "2.8", "soak_seconds": 2.0, "bucket_seconds": 1.0,
                 "metrics_url": "http://127.0.0.1:8000/metrics", "metrics_interval": 0.5})
     run["levels"][0]["server_metrics"] = {
         "enabled": True,
@@ -538,7 +538,7 @@ def test_bucketize_server_metrics_aligns_snapshots_to_buckets():
 
 def test_report_server_series_section_and_summary():
     run = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
-    run.update({"schema_version": "2.7", "soak_seconds": 2.0, "bucket_seconds": 1.0,
+    run.update({"schema_version": "2.8", "soak_seconds": 2.0, "bucket_seconds": 1.0,
                 "metrics_url": "http://127.0.0.1:8000/metrics", "metrics_interval": 0.5})
     run["levels"][0]["server_series"] = {
         "bucket_seconds": 1.0,
@@ -624,7 +624,7 @@ def test_gate_server_side_checks():
 
 def test_gate_stability_checks():
     base = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
-    base.update({"schema_version": "2.7", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    base.update({"schema_version": "2.8", "soak_seconds": 2.0, "bucket_seconds": 1.0})
     base["levels"][0].update({
         "soak": True, "duration_s": 2.0,
         "stability": {
@@ -635,7 +635,7 @@ def test_gate_stability_checks():
         },
     })
     cand = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
-    cand.update({"schema_version": "2.7", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    cand.update({"schema_version": "2.8", "soak_seconds": 2.0, "bucket_seconds": 1.0})
     stable = {
         "bucket_seconds": 1.0, "total_buckets": 2, "non_empty_buckets": 2,
         "mean_output_tps": 98.0, "output_tps_cv_pct": 7.0,
@@ -660,7 +660,7 @@ def test_gate_stability_checks():
         "output_tps_cv_pct": 25.0, "max_error_rate": 0.05, "slo_attainment_min": 0.80,
     })
     bad = _fake_run("soak_tp1_cache_on", [_level(1, 100.0, 200.0)])
-    bad.update({"schema_version": "2.7", "soak_seconds": 2.0, "bucket_seconds": 1.0})
+    bad.update({"schema_version": "2.8", "soak_seconds": 2.0, "bucket_seconds": 1.0})
     bad["levels"][0].update({"soak": True, "duration_s": 2.0, "stability": bad_stable})
     res = gate.evaluate_gate(
         base, bad, max_output_tps_cv_pct=10.0, min_stability_slo_attainment=0.95,
@@ -770,7 +770,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.7"
+        assert data["schema_version"] == "2.8"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -1013,7 +1013,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.7"
+        assert data["schema_version"] == "2.8"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -1069,7 +1069,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.7"
+        assert data["schema_version"] == "2.8"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -1123,7 +1123,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.7"
+        assert data["schema_version"] == "2.8"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
@@ -1209,7 +1209,7 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.7"
+        assert data["schema_version"] == "2.8"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "tool_replay_sample.jsonl"
@@ -1238,6 +1238,149 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
         assert summary["runs"][0]["prompt_file"]["tool_records"] == 2
         assert summary["runs"][0]["peak"]["tool_call_requests"] == 4
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+
+def test_load_prompt_file_tool_results_validation(tmp_path):
+    tool = {"type": "function", "function": {"name": "get_weather"}}
+    path = tmp_path / "tool_results.jsonl"
+    row = {"prompt": "weather?", "tools": [tool], "tool_results": {"get_weather": '{"temp_c": 18}'}}
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    loaded, meta = bench.load_prompt_file(path)
+    assert meta["tool_records"] == 1 and meta["tool_result_records"] == 1
+    assert loaded[0]["tool_results"] == {"get_weather": '{"temp_c": 18}'}
+    ns = argparse.Namespace(prompt_records=loaded, output_tokens=32)
+    spec = bench.request_for_index(ns, 0)
+    assert spec["tool_results"] == {"get_weather": '{"temp_c": 18}'}
+    plain = bench.request_for_index(argparse.Namespace(
+        output_tokens=8, input_tokens=16, seed=1, prompt_mode="shared", prompt_style="words"), 0)
+    assert plain["tool_results"] is None
+
+    bad_lines = (
+        '{"prompt": "x", "tool_results": {"get_weather": "ok"}}',
+        '{"prompt": "x", "tools": [{"type": "function"}], "tool_results": []}',
+        '{"prompt": "x", "tools": [{"type": "function"}], "tool_results": {"get_weather": 1}}',
+        '{"prompt": "x", "tools": [{"type": "function"}], "tool_results": {"": "ok"}}',
+    )
+    for bad_line in bad_lines:
+        bad = tmp_path / "bad_results.jsonl"
+        bad.write_text(bad_line + "\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            bench.load_prompt_file(bad)
+
+
+def test_merge_tool_call_delta_accumulates_fragments():
+    acc: dict[int, dict[str, str]] = {}
+    bench._merge_tool_call_delta(acc, {})
+    bench._merge_tool_call_delta(acc, {"content": "hi"})
+    assert acc == {}
+    bench._merge_tool_call_delta(acc, {"tool_calls": [
+        {"index": 0, "id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": ""}},
+        {"index": 1, "id": "call_b", "type": "function", "function": {"name": "lookup", "arguments": '{"id":'}},
+    ]})
+    bench._merge_tool_call_delta(acc, {"tool_calls": [
+        {"index": 0, "function": {"arguments": '{"city":"Kunming"}'}},
+        {"index": 1, "function": {"arguments": '"A1"}'}},
+    ]})
+    bench._merge_tool_call_delta(acc, {"tool_calls": [
+        {"index": 0, "function": {"arguments": ""}},
+        "ignored",
+    ]})
+    assert acc[0] == {"id": "call_a", "name": "get_weather", "arguments": '{"city":"Kunming"}'}
+    assert acc[1] == {"id": "call_b", "name": "lookup", "arguments": '{"id":"A1"}'}
+
+
+def test_summarize_level_tool_loop_metrics():
+    def _ok(rounds: int, calls: int) -> dict:
+        return {"ok": True, "ttft_ms": 100.0, "tpot_ms": 2.0, "latency_ms": 400.0,
+                "tokens": 30, "rounds": rounds, "tool_calls": calls}
+
+    results = [_ok(2, 1), _ok(3, 2), _ok(1, 0),
+               {"ok": False, "err": "boom", "latency_ms": 10.0, "rounds": 2}]
+    s = bench.summarize_level(2, results, 1.0, 16)
+    assert s["tool_loop_requests"] == 2
+    assert s["avg_rounds"] == 2.0
+    assert s["avg_tool_calls"] == 1.0 and s["tool_call_requests"] == 2
+    legacy = bench.summarize_level(1, [{"ok": True, "ttft_ms": 1.0, "tpot_ms": 1.0,
+                                        "latency_ms": 2.0, "tokens": 1}], 1.0, 8)
+    assert legacy["avg_rounds"] == 1.0 and legacy["tool_loop_requests"] == 0
+
+
+def test_report_rounds_column_for_tool_loop():
+    run = _fake_run("loop_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    run["levels"][0].update({"tool_call_requests": 8, "tool_call_rate": 1.0, "avg_tool_calls": 1.0,
+                             "tool_loop_requests": 8, "avg_rounds": 2.0})
+    report, summary = analyze.build_report([run])
+    header = [ln for ln in report.splitlines() if ln.startswith("| tag |")][0]
+    assert header.endswith("| tool calls @peak | rounds @peak |")
+    row = [ln for ln in report.splitlines() if ln.startswith("| loop_tp1_cache_on |")][0]
+    assert row.endswith("| 100.0% | 2.00 |")
+    assert summary["runs"][0]["peak"]["avg_rounds"] == 2.0
+    assert summary["runs"][0]["peak"]["tool_loop_requests"] == 8
+    plain = _fake_run("plain_tp1_cache_on", [_level(1, 100.0, 200.0)])
+    plain_report, _ = analyze.build_report([plain])
+    assert "rounds @peak" not in plain_report
+
+
+def test_end_to_end_mock_tool_loop_replay(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "0"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "tool_loop.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--prompt-file", str(ROOT / "examples" / "tool_loop_sample.jsonl"),
+             "--max-tool-rounds", "3",
+             "--concurrency", "1", "--num-prompts", "4", "--output-tokens", "16",
+             "--warmup", "0", "--tag", "mock_tool_loop_tp1_cache_on", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.8"
+        assert data["max_tool_rounds"] == 3
+        pf = data["prompt_file"]
+        assert pf["records"] == 2 and pf["multi_turn_records"] == 1
+        assert pf["max_tokens_overrides"] == 2 and pf["tool_records"] == 2
+        assert pf["tool_result_records"] == 2
+        level = data["levels"][0]
+        assert level["ok"] == 4 and level["fail"] == 0
+        assert level["avg_rounds"] == 2.0
+        assert level["tool_loop_requests"] == 4
+        assert level["tool_call_requests"] == 4 and level["tool_call_rate"] == 1.0
+        assert level["avg_tool_calls"] == 1.0
+        # 2 rounds per prompt: tool call round + final text round (16/24 tokens each) -> mean 40.0
+        assert level["avg_output_tokens"] == 40.0
+        assert level["errors_sample"] == []
+
+        report_path = tmp_path / "report.md"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+             "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        report = report_path.read_text(encoding="utf-8")
+        assert "rounds @peak" in report
+        assert "| mock_tool_loop_tp1_cache_on |" in report
+        summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+        assert summary["runs"][0]["max_tool_rounds"] == 3
+        assert summary["runs"][0]["peak"]["avg_rounds"] == 2.0
+        assert summary["runs"][0]["peak"]["tool_loop_requests"] == 4
     finally:
         server.terminate()
         try:
