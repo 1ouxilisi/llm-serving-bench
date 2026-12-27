@@ -56,7 +56,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.5"
+SCHEMA_VERSION = "2.6"
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -378,6 +378,23 @@ def _pick_metric(values: dict[str, float], needles: tuple[str, ...]) -> tuple[st
     return None, None
 
 
+_SERVER_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("prompt_tokens", ("prompt_tokens_total",)),
+    ("generation_tokens", ("generation_tokens_total",)),
+    ("request_success", ("request_success_total",)),
+    ("prefix_cache_queries", ("prefix_cache_queries_total",)),
+    ("prefix_cache_hits", ("prefix_cache_hits_total",)),
+    ("preemptions", ("num_preemptions_total", "preemptions_total", "preemption")),
+)
+
+_SERVER_GAUGE_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("num_requests_running", ("num_requests_running",)),
+    ("num_requests_waiting", ("num_requests_waiting",)),
+    ("kv_cache_usage_perc", ("kv_cache_usage_perc", "gpu_cache_usage_perc")),
+    ("cpu_cache_usage_perc", ("cpu_cache_usage_perc",)),
+)
+
+
 def summarize_server_metrics(
     snapshots: list[dict[str, Any]],
     warnings: list[str] | None = None,
@@ -401,16 +418,8 @@ def summarize_server_metrics(
     first_vals = first.get("values") or {}
     last_vals = last.get("values") or {}
 
-    counter_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("prompt_tokens", ("prompt_tokens_total",)),
-        ("generation_tokens", ("generation_tokens_total",)),
-        ("request_success", ("request_success_total",)),
-        ("prefix_cache_queries", ("prefix_cache_queries_total",)),
-        ("prefix_cache_hits", ("prefix_cache_hits_total",)),
-        ("preemptions", ("num_preemptions_total", "preemptions_total", "preemption")),
-    )
     counters: dict[str, float | None] = {}
-    for key, needles in counter_specs:
+    for key, needles in _SERVER_COUNTER_SPECS:
         _, v0 = _pick_metric(first_vals, needles)
         _, v1 = _pick_metric(last_vals, needles)
         if v0 is None or v1 is None:
@@ -436,14 +445,8 @@ def summarize_server_metrics(
     if queries is not None and hits is not None and queries > 0:
         cache_rate = round(float(hits) / float(queries), 4)
 
-    gauge_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("num_requests_running", ("num_requests_running",)),
-        ("num_requests_waiting", ("num_requests_waiting",)),
-        ("kv_cache_usage_perc", ("kv_cache_usage_perc", "gpu_cache_usage_perc")),
-        ("cpu_cache_usage_perc", ("cpu_cache_usage_perc",)),
-    )
     gauges: dict[str, dict[str, Any]] = {}
-    for key, needles in gauge_specs:
+    for key, needles in _SERVER_GAUGE_SPECS:
         series: list[float] = []
         metric_name: str | None = None
         for snap in snaps:
@@ -470,6 +473,107 @@ def summarize_server_metrics(
         "prefix_cache_hit_rate": cache_rate,
         "gauges": gauges,
         "warnings": warnings,
+    }
+
+
+def bucketize_server_metrics(
+    snapshots: list[dict[str, Any]],
+    bucket_seconds: float,
+    wall_s: float,
+) -> dict[str, Any]:
+    """Align Prometheus snapshots with the --bucket-seconds request buckets.
+
+    Samples are assigned to ``[k*B, (k+1)*B)`` by timestamp (the final sample at
+    ``wall_s`` is clamped into the last bucket). Counter deltas use the last
+    sample of the immediately preceding bucket as baseline (the first in-bucket
+    sample for bucket 0), so each bucket reports server-side activity inside
+    that bucket without double counting. Rates divide the delta by the actual
+    timestamp span between the two snapshots used, so a short trailing partial
+    bucket does not inflate rates. Gauges aggregate only the samples inside the
+    bucket.
+    """
+    if bucket_seconds <= 0:
+        raise ValueError("bucket_seconds must be > 0")
+    snaps = sorted(snapshots or [], key=lambda s: float(s.get("t_s", 0.0)))
+    n_buckets = max(1, int(math.ceil(wall_s / bucket_seconds))) if wall_s > 0 else 1
+    assigned: list[list[int]] = [[] for _ in range(n_buckets)]
+    for i, snap in enumerate(snaps):
+        t = float(snap.get("t_s", 0.0))
+        idx = min(n_buckets - 1, max(0, int(t // bucket_seconds)))
+        assigned[idx].append(i)
+
+    buckets: list[dict[str, Any]] = []
+    prev_last: int | None = None
+    for idx in range(n_buckets):
+        start_s = idx * bucket_seconds
+        width_s = min(bucket_seconds, max(0.0, wall_s - start_s))
+        partial = width_s < bucket_seconds - 1e-9
+        idxs = assigned[idx]
+        in_bucket = [snaps[i] for i in idxs]
+
+        counters: dict[str, float | None] = {key: None for key, _ in _SERVER_COUNTER_SPECS}
+        rates: dict[str, float | None] = {
+            "prompt_tokens_per_s": None,
+            "generation_tokens_per_s": None,
+            "request_success_per_s": None,
+        }
+        cache_rate: float | None = None
+        if idxs and (prev_last is not None or len(idxs) >= 2):
+            base_idx = prev_last if prev_last is not None else idxs[0]
+            end_vals = snaps[idxs[-1]].get("values") or {}
+            start_vals = snaps[base_idx].get("values") or {}
+            span_s = float(snaps[idxs[-1]].get("t_s", 0.0)) - float(snaps[base_idx].get("t_s", 0.0))
+            for key, needles in _SERVER_COUNTER_SPECS:
+                _, v0 = _pick_metric(start_vals, needles)
+                _, v1 = _pick_metric(end_vals, needles)
+                if v0 is not None and v1 is not None and v1 >= v0:
+                    counters[key] = round(v1 - v0, 4)
+            for key in ("prompt_tokens", "generation_tokens", "request_success"):
+                delta = counters.get(key)
+                if delta is not None and span_s > 0:
+                    rates[f"{key}_per_s"] = round(float(delta) / span_s, 3)
+            queries = counters.get("prefix_cache_queries")
+            hits = counters.get("prefix_cache_hits")
+            if queries is not None and hits is not None and queries > 0:
+                cache_rate = round(float(hits) / float(queries), 4)
+
+        gauges: dict[str, dict[str, Any]] = {}
+        if in_bucket:
+            for key, needles in _SERVER_GAUGE_SPECS:
+                values: list[float] = []
+                metric_name: str | None = None
+                for snap in in_bucket:
+                    name, val = _pick_metric(snap.get("values") or {}, needles)
+                    if val is not None:
+                        metric_name = metric_name or name
+                        values.append(float(val))
+                if values:
+                    gauges[key] = {
+                        "metric": metric_name,
+                        "samples": len(values),
+                        "min": round(min(values), 4),
+                        "mean": round(sum(values) / len(values), 4),
+                        "max": round(max(values), 4),
+                        "last": round(values[-1], 4),
+                    }
+
+        buckets.append({
+            "bucket": idx,
+            "start_s": round(start_s, 3),
+            "end_s": round(min(wall_s, (idx + 1) * bucket_seconds), 3),
+            "duration_s": round(width_s, 3),
+            "partial": partial,
+            "samples": len(idxs),
+            "counters": counters,
+            "rates": rates,
+            "prefix_cache_hit_rate": cache_rate,
+            "gauges": gauges,
+        })
+        prev_last = idxs[-1] if idxs else None
+    return {
+        "bucket_seconds": bucket_seconds,
+        "samples_total": len(snaps),
+        "buckets": buckets,
     }
 
 
@@ -775,6 +879,17 @@ def _attach_timeseries(
     level["stability"] = stability
 
 
+def _attach_server_series(
+    level: dict[str, Any],
+    sampler: ServerMetricsSampler | None,
+    bucket_seconds: float,
+    wall_s: float,
+) -> None:
+    if sampler is None or bucket_seconds <= 0:
+        return
+    level["server_series"] = bucketize_server_metrics(sampler.snapshots, bucket_seconds, wall_s)
+
+
 async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any]:
     sem = asyncio.Semaphore(concurrency)
     connector = aiohttp.TCPConnector(limit=0)
@@ -823,6 +938,9 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
+        _attach_server_series(
+            level, sampler, getattr(args, "bucket_seconds", 0.0) or 0.0, wall
+        )
     return level
 
 
@@ -883,6 +1001,9 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
+        _attach_server_series(
+            level, sampler, getattr(args, "bucket_seconds", 0.0) or 0.0, wall
+        )
     return level
 
 
@@ -977,6 +1098,9 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
+        _attach_server_series(
+            level, sampler, getattr(args, "bucket_seconds", 0.0) or 0.0, wall
+        )
     return level
 
 
