@@ -376,6 +376,41 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                     f"{tool_retries} retry / {tool_attempts} attempts "
                     f"(attempt failure {rate * 100:.1f}%{timeout_txt})"
                 )
+            breakdown = lv.get("tool_breakdown")
+            if isinstance(breakdown, dict) and breakdown:
+                parts: list[str] = []
+                for tool_name in sorted(breakdown):
+                    raw_stat = breakdown[tool_name]
+                    if not isinstance(raw_stat, dict):
+                        continue
+                    calls = int(raw_stat.get("calls", 0) or 0)
+                    attempts = int(raw_stat.get("attempts", 0) or 0)
+                    retries = int(raw_stat.get("retries", 0) or 0)
+                    failed_calls = int(raw_stat.get("failed_calls", 0) or 0)
+                    timeout_calls = int(raw_stat.get("timeout_calls", 0) or 0)
+                    deadline_calls = int(raw_stat.get("deadline_calls", 0) or 0)
+                    total_wait = float(raw_stat.get("total_wait_ms", 0.0) or 0.0)
+                    detail = f"{tool_name}: {calls} calls"
+                    if attempts > 0:
+                        detail += f" / {attempts} attempts"
+                    if retries > 0:
+                        detail += f" / {retries} retry"
+                    if failed_calls > 0:
+                        detail += f" / {failed_calls} failed"
+                        sub: list[str] = []
+                        if timeout_calls > 0:
+                            sub.append(f"{timeout_calls} timeout")
+                        if deadline_calls > 0:
+                            sub.append(f"{deadline_calls} deadline")
+                        if sub:
+                            detail += f" ({', '.join(sub)})"
+                    if total_wait > 0:
+                        detail += f" / {total_wait:.1f} ms wait"
+                    parts.append(detail)
+                if parts:
+                    notes.append(
+                        f"- Per-tool stats ({tag} {level_label(key)}): " + "; ".join(parts)
+                    )
         max_retries = r.get("max_retries")
         if isinstance(max_retries, int) and max_retries > 0:
             base = r.get("retry_backoff_ms")

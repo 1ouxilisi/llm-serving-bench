@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.26.0 — 2026-12-28
+
+- `bench.py` 新增按工具维度统计：`_simulate_tool_round` 的 outcome 记录工具名，`one_request` 新增请求级 `tool_stats`（按工具名汇总 `calls` / `attempts` / `retries` / `failed_calls` / `failed_attempts` / `timeout_calls` / `timeout_attempts` / `deadline_calls` / `deadline_attempts` / `total_wait_ms`）；`summarize_level` 在成功请求上聚合为档位 `tool_breakdown`（旧结果缺 `tool_stats` 时为空对象）。
+- `analyze.py` 在存在 `tool_breakdown` 时追加 `Per-tool stats (tag c=N): ...` 说明行（含 calls/attempts/retry/failed 及 timeout/deadline 细分/累计等待），summary 的 `peak` 保留 `tool_breakdown`；新增辅助 `_empty_tool_stat` / `_add_tool_stat` / `_finalize_tool_stats`。
+- bench schema 升至 `2.21`，User-Agent 升至 `llm-serving-bench/2.21`（gate schema 保持 `1.7`）。`total_wait_ms` 为每个调用等待的累计值，并行多调用时与按轮 max/sum 的 `tool_wait_ms` / `avg_tool_wait_ms` 口径不同。
+- 测试增至 96 项（Linux 96 passed）：新增 `one_request` 多工具统计（天气业务失败重试等待 + 订单成功）、档位聚合与旧结果空 breakdown、报告 `Per-tool stats` 与 summary 保留；扩展 deadline `one_request` 与端到端 mock 断言的 `tool_stats` / `tool_breakdown` / 报告行；全部 schema 断言更新至 2.21；README 新增 v0.26.0 章节并更新参数、文件表、验证与已知限制。
+
 ## v0.25.0 — 2026-12-28
 
 - `bench.py` 新增工具调用总 deadline：CLI `--tool-deadline-ms`（默认 0 关闭，必须 >=0）与 JSONL `tool_policies.deadline_ms`（>=0 数值，0 为该工具关闭，未设置回退全局）；非法值/布尔/字符串带行号报错。单个调用累计尝试延迟、超时等待与重试退避。

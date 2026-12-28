@@ -85,7 +85,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.20"
+SCHEMA_VERSION = "2.21"
 TOOL_EXEC_MODES = ("parallel", "sequential")
 TOOL_POLICY_KEYS = (
     "fail_rate", "timeout_ms", "deadline_ms", "max_retries", "retry_backoff_ms",
@@ -678,6 +678,41 @@ async def _stream_round(
         }
 
 
+TOOL_STAT_INT_FIELDS = (
+    "calls", "attempts", "retries", "failed_calls", "failed_attempts",
+    "timeout_calls", "timeout_attempts", "deadline_calls", "deadline_attempts",
+)
+
+
+def _empty_tool_stat() -> dict[str, Any]:
+    stat: dict[str, Any] = {field: 0 for field in TOOL_STAT_INT_FIELDS}
+    stat["total_wait_ms"] = 0.0
+    return stat
+
+
+def _add_tool_stat(acc: dict[str, dict[str, Any]], name: str, outcome: dict[str, Any]) -> None:
+    stat = acc.setdefault(name, _empty_tool_stat())
+    stat["calls"] += 1
+    stat["attempts"] += int(outcome.get("attempts", 0) or 0)
+    stat["retries"] += int(outcome.get("retries", 0) or 0)
+    stat["failed_calls"] += 1 if outcome.get("failed") else 0
+    stat["failed_attempts"] += int(outcome.get("failed_attempts", 0) or 0)
+    stat["timeout_calls"] += 1 if outcome.get("timed_out") else 0
+    stat["timeout_attempts"] += int(outcome.get("timeout_attempts", 0) or 0)
+    stat["deadline_calls"] += 1 if outcome.get("deadline_exceeded") else 0
+    stat["deadline_attempts"] += int(outcome.get("deadline_attempts", 0) or 0)
+    stat["total_wait_ms"] += float(outcome.get("wait_ms", 0.0) or 0.0)
+
+
+def _finalize_tool_stats(acc: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for name in sorted(acc):
+        stat = dict(acc[name])
+        stat["total_wait_ms"] = round(float(stat.get("total_wait_ms", 0.0) or 0.0), 1)
+        out[name] = stat
+    return out
+
+
 def _simulate_tool_round(
     tool_calls: dict[int, dict[str, Any]],
     tool_delays: dict[str, float] | None,
@@ -861,6 +896,7 @@ def _simulate_tool_round(
             break
         final_kind = "deadline" if deadline_exceeded else (last_kind if failed else None)
         outcomes[idx] = {
+            "name": call_name,
             "failed": failed,
             "kind": final_kind,
             "timed_out": bool(failed and final_kind == "timeout"),
@@ -1001,7 +1037,7 @@ async def one_request(
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.20"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.21"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -1044,6 +1080,7 @@ async def one_request(
     tool_timeout_calls_total = 0
     tool_deadline_attempts_total = 0
     tool_deadline_calls_total = 0
+    tool_stats: dict[str, dict[str, Any]] = {}
     for round_idx in range(1, max_rounds + 1):
         payload: dict[str, Any] = {
             "model": model,
@@ -1139,6 +1176,9 @@ async def one_request(
         tool_timeout_calls_total += tool_plan["timeout_calls"]
         tool_deadline_attempts_total += tool_plan["deadline_attempts"]
         tool_deadline_calls_total += tool_plan["deadline_calls"]
+        for outcome in tool_plan["outcomes"].values():
+            stat_name = str(outcome.get("name") or "tool")
+            _add_tool_stat(tool_stats, stat_name, outcome)
         if round_wait_ms > 0:
             await asyncio.sleep(round_wait_ms / 1000.0)
             tool_wait_ms += round_wait_ms
@@ -1205,6 +1245,7 @@ async def one_request(
         "tool_timeout_calls": tool_timeout_calls_total,
         "tool_deadline_attempts": tool_deadline_attempts_total,
         "tool_deadline_calls": tool_deadline_calls_total,
+        "tool_stats": _finalize_tool_stats(tool_stats),
         "rounds": rounds,
         "attempts": attempts_total,
         "retries": retries_total,
@@ -1585,6 +1626,19 @@ def summarize_level(
     tool_timeout_calls = sum(int(r.get("tool_timeout_calls", 0) or 0) for r in ok)
     tool_deadline_attempts = sum(int(r.get("tool_deadline_attempts", 0) or 0) for r in ok)
     tool_deadline_calls = sum(int(r.get("tool_deadline_calls", 0) or 0) for r in ok)
+    tool_breakdown_acc: dict[str, dict[str, Any]] = {}
+    for r in ok:
+        raw_stats = r.get("tool_stats")
+        if not isinstance(raw_stats, dict):
+            continue
+        for tool_name, raw_stat in raw_stats.items():
+            if not isinstance(tool_name, str) or not isinstance(raw_stat, dict):
+                continue
+            stat = tool_breakdown_acc.setdefault(tool_name, _empty_tool_stat())
+            for field in TOOL_STAT_INT_FIELDS:
+                stat[field] += int(raw_stat.get(field, 0) or 0)
+            stat["total_wait_ms"] += float(raw_stat.get("total_wait_ms", 0.0) or 0.0)
+    tool_breakdown = _finalize_tool_stats(tool_breakdown_acc)
     rounds_vals = [max(1, int(r.get("rounds", 1) or 1)) for r in ok]
     tool_waits = [float(r.get("tool_wait_ms", 0.0) or 0.0) for r in ok]
     model_lats = [float(r.get("model_latency_ms", r.get("latency_ms", 0.0)) or 0.0) for r in ok]
@@ -1696,6 +1750,7 @@ def summarize_level(
         "tool_timeout_calls": tool_timeout_calls,
         "tool_deadline_attempts": tool_deadline_attempts,
         "tool_deadline_calls": tool_deadline_calls,
+        "tool_breakdown": tool_breakdown,
         "tool_retry_rate": round(tool_retries / tool_attempts, 4) if tool_attempts else 0.0,
         "tool_failure_rate": round(tool_failed_attempts / tool_attempts, 4) if tool_attempts else 0.0,
         "tool_timeout_rate": round(tool_timeout_attempts / tool_attempts, 4) if tool_attempts else 0.0,
