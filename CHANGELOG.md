@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.22.0 — 2026-12-28
+
+- `bench.py` 新增工具超时与按工具故障策略：JSONL 记录可选 `tool_policies`（工具名 → `{"fail_rate": 0–1, "timeout_ms": >=0}`，需先有 `tools`；未知键、越界值、非法类型带行号报错），按工具覆盖全局失败率与超时预算，`timeout_ms=0` 关闭该工具超时；新增 CLI `--tool-timeout-ms`（默认 0 关闭）作为全局每次工具尝试超时预算。采样延迟超过预算即判 `timeout` 失败且只计预算等待，重试耗尽后回填 `{"error":"tool_timeout"}`；每工具 `fail_rate` 可独立于全局 `--tool-fail-rate` 生效，超时与业务失败共用 `--max-tool-retries` 与退避。
+- 请求新增 `tool_timeout_attempts` / `tool_timeout_calls`，档位新增同名汇总与 `tool_timeout_rate`（超时尝试 ÷ 工具尝试）；顶层新增 `tool_timeout_ms`，`prompt_file` 元数据新增 `tool_policy_records`；bench schema 升至 `2.17`，User-Agent 升至 `llm-serving-bench/2.17`。
+- `gate.py` 新增可选 `--max-tool-timeout-rate`（0–1）：候选 `tool_timeout_rate` 超限、字段缺失（提示需 v0.22+）或 `tool_attempts=0` 直接判失败；Markdown/JSON 阈值、表格、失败明细同步输出；gate schema 升至 `1.6`。
+- `analyze.py` 在工具故障列与说明中追加超时（`N failed (M timeout) / R retry`、`timeout X%`），`Tool policy` 追加 `timeout_ms`，summary 保留 `tool_timeout_ms`；`run_all.sh` 新增 `TOOL_TIMEOUT_MS` 透传；示例新增 `examples/tool_timeout_policy_sample.jsonl`；Makefile 新增 `mock-tool-timeout` / `gate-tool-timeout`；CI 新增工具超时策略冒烟（PORT 18013）与门禁检查。
+- 测试增至 79 项（Linux 79 passed）：新增 `tool_policies` 加载与非法输入校验、`_simulate_tool_round` 超时/按工具 fail_rate/覆盖全局超时、`one_request` 超时错误回填、档位与报告超时指标、gate 超时阈值通过/超限/缺字段/零尝试/CLI、mock 端到端超时策略（6 次尝试、2 次超时调用、超时率 66.7%、等待 65 ms）；全部 schema 断言更新至 2.17 / gate 1.6；README 新增 v0.22.0 章节并更新参数、环境变量、文件表与已知限制。
+
 ## v0.21.0 — 2026-12-28
 
 - `bench.py` 新增 `--slo-max-tool-failed-calls` 与 `--slo-max-tool-retries`（默认 -1 关闭，0 允许零失败/零重试）：单请求 `tool_failed_calls` 或 `tool_retries` 超过预算即判 SLO 未达标；任一预算启用即开启 SLO/goodput 统计，与 TTFT/TPOT/ITL p95 阈值同时生效。

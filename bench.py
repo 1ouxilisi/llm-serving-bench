@@ -57,6 +57,10 @@ Notes:
   * Tool calls can simulate failures: --tool-fail-rate injects per-attempt
     failures, --max-tool-retries retries each call with --tool-retry-backoff-ms
     backoff, and exhausted calls feed DEFAULT_TOOL_ERROR back to the model.
+    --tool-timeout-ms sets a global per-attempt delay budget that fails as a
+    timeout (kind=timeout, waits only the budget) and feeds
+    DEFAULT_TOOL_TIMEOUT_ERROR after retries; JSONL "tool_policies" maps a tool
+    name to {"fail_rate", "timeout_ms"} to override either per tool.
 """
 from __future__ import annotations
 
@@ -77,11 +81,13 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.16"
+SCHEMA_VERSION = "2.17"
 TOOL_EXEC_MODES = ("parallel", "sequential")
+TOOL_POLICY_KEYS = ("fail_rate", "timeout_ms")
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_TOOL_RESULT = '{"ok":true}'
 DEFAULT_TOOL_ERROR = '{"error":"tool_failed"}'
+DEFAULT_TOOL_TIMEOUT_ERROR = '{"error":"tool_timeout"}'
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -149,6 +155,10 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
     "tools") supplies canned tool outputs for --max-tool-rounds > 1 loops.
     Optional "tool_delays" (object mapping tool name -> non-negative ms; requires
     "tools") simulates tool execution latency between tool-loop rounds.
+    Optional "tool_policies" (object mapping tool name -> {"fail_rate": 0..1,
+    "timeout_ms": >=0}; requires "tools") overrides failure probability and/or
+    sets a per-attempt timeout budget for that tool; timeout_ms=0 disables the
+    global timeout for that tool.
     Optional "id" is kept for tracing only.
 
     Returns (records, metadata). Raises ValueError with line number on bad input.
@@ -247,6 +257,43 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
                 if isinstance(delay_ms, bool) or not isinstance(delay_ms, (int, float)) or delay_ms < 0:
                     raise ValueError(f"{p.name}:{line_no}: 'tool_delays[{tool_name!r}]' must be a non-negative number")
             rec["tool_delays"] = raw_delays
+        raw_policies = obj.get("tool_policies")
+        if raw_policies is not None:
+            if "tools" not in rec:
+                raise ValueError(f"{p.name}:{line_no}: 'tool_policies' requires 'tools'")
+            if not isinstance(raw_policies, dict):
+                raise ValueError(
+                    f"{p.name}:{line_no}: 'tool_policies' must be an object mapping tool name to policy"
+                )
+            policies: dict[str, dict[str, float]] = {}
+            for tool_name, raw_policy in raw_policies.items():
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    raise ValueError(f"{p.name}:{line_no}: 'tool_policies' keys must be non-empty strings")
+                if not isinstance(raw_policy, dict):
+                    raise ValueError(f"{p.name}:{line_no}: 'tool_policies[{tool_name!r}]' must be an object")
+                unknown = sorted(set(raw_policy) - set(TOOL_POLICY_KEYS))
+                if unknown:
+                    raise ValueError(
+                        f"{p.name}:{line_no}: 'tool_policies[{tool_name!r}]' has unknown key(s) "
+                        f"{', '.join(unknown)}; allowed: {', '.join(TOOL_POLICY_KEYS)}"
+                    )
+                policy: dict[str, float] = {}
+                if "fail_rate" in raw_policy:
+                    fr = raw_policy["fail_rate"]
+                    if isinstance(fr, bool) or not isinstance(fr, (int, float)) or not 0.0 <= float(fr) <= 1.0:
+                        raise ValueError(
+                            f"{p.name}:{line_no}: 'tool_policies[{tool_name!r}].fail_rate' must be between 0 and 1"
+                        )
+                    policy["fail_rate"] = float(fr)
+                if "timeout_ms" in raw_policy:
+                    tm = raw_policy["timeout_ms"]
+                    if isinstance(tm, bool) or not isinstance(tm, (int, float)) or tm < 0:
+                        raise ValueError(
+                            f"{p.name}:{line_no}: 'tool_policies[{tool_name!r}].timeout_ms' must be a non-negative number"
+                        )
+                    policy["timeout_ms"] = float(tm)
+                policies[tool_name] = policy
+            rec["tool_policies"] = policies
         if isinstance(obj.get("id"), (str, int)):
             rec["id"] = str(obj["id"])
         records.append(rec)
@@ -264,6 +311,7 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
         "tool_records": sum(1 for r in records if "tools" in r),
         "tool_result_records": sum(1 for r in records if "tool_results" in r),
         "tool_delay_records": sum(1 for r in records if "tool_delays" in r),
+        "tool_policy_records": sum(1 for r in records if "tool_policies" in r),
     }
     return records, meta
 
@@ -272,10 +320,11 @@ def request_for_index(args: argparse.Namespace, request_index: int) -> dict[str,
     """Return the request spec for one request index.
 
     Keys: ``prompt``, ``messages``, ``max_tokens``, ``tools``, ``tool_choice``,
-    ``tool_results``, ``tool_delays``.
+    ``tool_results``, ``tool_delays``, ``tool_policies``.
     Dataset replay (args.prompt_records) cycles through records in order, carrying
-    that record's optional tools/tool_choice/tool_results; otherwise a synthetic
-    single-turn prompt is generated with the existing prompt settings (no tools).
+    that record's optional tools/tool_choice/tool_results/tool_delays/tool_policies;
+    otherwise a synthetic single-turn prompt is generated with the existing prompt
+    settings (no tools).
     """
     records = getattr(args, "prompt_records", None)
     if records:
@@ -288,6 +337,7 @@ def request_for_index(args: argparse.Namespace, request_index: int) -> dict[str,
             "tool_choice": rec.get("tool_choice"),
             "tool_results": rec.get("tool_results"),
             "tool_delays": rec.get("tool_delays"),
+            "tool_policies": rec.get("tool_policies"),
         }
     prompt = make_prompt(
         args.input_tokens,
@@ -304,6 +354,7 @@ def request_for_index(args: argparse.Namespace, request_index: int) -> dict[str,
         "tool_choice": None,
         "tool_results": None,
         "tool_delays": None,
+        "tool_policies": None,
     }
 
 
@@ -581,24 +632,33 @@ def _simulate_tool_round(
     fail_rate: float = 0.0,
     max_retries: int = 0,
     retry_backoff_ms: float = 0.0,
+    tool_policies: dict[str, dict[str, Any]] | None = None,
+    timeout_ms: float = 0.0,
 ) -> dict[str, Any]:
-    """Simulate one assistant turn's tool calls, failures and retries.
+    """Simulate one assistant turn's tool calls, failures, timeouts and retries.
 
     Each call's configured delay is sampled on every attempt (with optional
-    uniform ``+/- jitter_ms``). When ``fail_rate > 0`` each attempt fails with
-    that probability using ``failure_rng``; failed calls are retried up to
-    ``max_retries`` times with ``retry_backoff_ms`` between attempts. The wait
-    includes all attempt delays and retry backoffs; ``parallel`` takes the max
-    over calls and ``sequential`` sums them.
+    uniform ``+/- jitter_ms``). Per-tool ``tool_policies`` may override
+    ``fail_rate`` and ``timeout_ms`` for a named tool; otherwise the global
+    ``fail_rate`` and ``timeout_ms`` apply. A positive timeout budget makes an
+    attempt fail with kind ``timeout`` when its sampled delay exceeds the
+    budget, charging only the timeout budget as wait (the real call would be
+    abandoned at the deadline). Non-timeout failures are random with the
+    effective failure probability, using ``failure_rng``. Failed calls are
+    retried up to ``max_retries`` times with ``retry_backoff_ms`` between
+    attempts. The wait includes all attempt delays/timeout budgets and retry
+    backoffs; ``parallel`` takes the max over calls and ``sequential`` sums them.
     """
     if exec_mode not in TOOL_EXEC_MODES:
         raise ValueError(f"unknown tool exec mode: {exec_mode}")
     delays_map = tool_delays if isinstance(tool_delays, dict) else {}
+    policies_map = tool_policies if isinstance(tool_policies, dict) else {}
     default_delay = max(0.0, float(default_delay_ms or 0.0))
     jitter = max(0.0, float(jitter_ms or 0.0))
     fail_prob = min(1.0, max(0.0, float(fail_rate or 0.0)))
     retry_cap = max(0, int(max_retries or 0))
     backoff = max(0.0, float(retry_backoff_ms or 0.0))
+    global_timeout = max(0.0, float(timeout_ms or 0.0))
     if jitter > 0 and rng is None:
         rng = random.Random(0)
     if fail_prob > 0 and failure_rng is None:
@@ -613,31 +673,59 @@ def _simulate_tool_round(
             base = max(0.0, float(raw_delay))
         else:
             base = default_delay
+        raw_policy = policies_map.get(call_name)
+        policy = raw_policy if isinstance(raw_policy, dict) else {}
+        call_fail_prob = fail_prob
+        raw_fr = policy.get("fail_rate")
+        if isinstance(raw_fr, (int, float)) and not isinstance(raw_fr, bool):
+            call_fail_prob = min(1.0, max(0.0, float(raw_fr)))
+        raw_tm = policy.get("timeout_ms")
+        if isinstance(raw_tm, (int, float)) and not isinstance(raw_tm, bool):
+            tool_timeout = max(0.0, float(raw_tm))
+        else:
+            tool_timeout = global_timeout
+        timeout_limit = tool_timeout if tool_timeout > 0 else None
+        if call_fail_prob > 0 and failure_rng is None:
+            failure_rng = random.Random(0)
         attempts = 0
         failed_attempts = 0
+        timeout_attempts = 0
         call_wait = 0.0
         failed = False
+        last_kind: str | None = None
         while True:
             attempts += 1
             delay = base
             if jitter > 0 and rng is not None:
                 delay = max(0.0, delay + rng.uniform(-jitter, jitter))
-            call_wait += delay
-            failed = bool(
-                fail_prob > 0 and failure_rng is not None
-                and failure_rng.random() < fail_prob
-            )
-            if failed:
+            timed_out = timeout_limit is not None and delay > timeout_limit
+            call_wait += timeout_limit if timed_out else delay
+            if timed_out:
+                failed = True
                 failed_attempts += 1
+                timeout_attempts += 1
+                last_kind = "timeout"
+            else:
+                failed = bool(
+                    call_fail_prob > 0 and failure_rng is not None
+                    and failure_rng.random() < call_fail_prob
+                )
+                if failed:
+                    failed_attempts += 1
+                    last_kind = "failed"
+            if failed:
                 if attempts <= retry_cap:
                     call_wait += backoff
                     continue
             break
         outcomes[idx] = {
             "failed": failed,
+            "kind": last_kind if failed else None,
+            "timed_out": bool(failed and last_kind == "timeout"),
             "attempts": attempts,
             "retries": attempts - 1,
             "failed_attempts": failed_attempts,
+            "timeout_attempts": timeout_attempts,
             "wait_ms": call_wait,
         }
         call_waits.append(call_wait)
@@ -654,6 +742,8 @@ def _simulate_tool_round(
         "retries": sum(o["retries"] for o in outcomes.values()),
         "failed_attempts": sum(o["failed_attempts"] for o in outcomes.values()),
         "failed_calls": sum(1 for o in outcomes.values() if o["failed"]),
+        "timeout_attempts": sum(o["timeout_attempts"] for o in outcomes.values()),
+        "timeout_calls": sum(1 for o in outcomes.values() if o.get("timed_out")),
         "outcomes": outcomes,
     }
 
@@ -703,6 +793,8 @@ async def one_request(
     tool_fail_rate: float = 0.0,
     max_tool_retries: int = 0,
     tool_retry_backoff_ms: float = 0.0,
+    tool_timeout_ms: float = 0.0,
+    tool_policies: dict[str, dict[str, Any]] | None = None,
     tool_exec_mode: str = "parallel",
     seed: int = 1234,
     request_index: int = 0,
@@ -740,13 +832,18 @@ async def one_request(
     round (tool-loop waits between rounds are excluded). ``tool_fail_rate``
     injects per-attempt tool failures, ``max_tool_retries`` retries each failed
     call with ``tool_retry_backoff_ms`` between attempts, and an exhausted call
-    feeds ``DEFAULT_TOOL_ERROR`` back as the tool result.
+    feeds ``DEFAULT_TOOL_ERROR`` back as the tool result. ``tool_timeout_ms``
+    sets a global per-attempt timeout budget: a sampled delay above the budget
+    fails with kind ``timeout`` after waiting only the budget; per-tool
+    ``tool_policies`` may override ``fail_rate`` and/or ``timeout_ms`` (0
+    disables timeout for that tool), and exhausted timeouts feed
+    ``DEFAULT_TOOL_TIMEOUT_ERROR``.
     """
     url = chat_completions_url(base_url)
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.16"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.17"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -760,6 +857,8 @@ async def one_request(
     tool_fail_prob = min(1.0, max(0.0, float(tool_fail_rate or 0.0)))
     max_tool_retries_n = max(0, int(max_tool_retries or 0))
     tool_retry_backoff = max(0.0, float(tool_retry_backoff_ms or 0.0))
+    tool_timeout = max(0.0, float(tool_timeout_ms or 0.0))
+    tool_policies_map = tool_policies if isinstance(tool_policies, dict) else {}
     max_retries_n = max(0, int(max_retries or 0))
     backoff_base_ms = max(0.0, float(retry_backoff_ms or 0.0))
     backoff_max_ms = max(0.0, float(retry_backoff_max_ms or 0.0))
@@ -780,6 +879,8 @@ async def one_request(
     tool_retries_total = 0
     tool_failed_attempts_total = 0
     tool_failed_calls_total = 0
+    tool_timeout_attempts_total = 0
+    tool_timeout_calls_total = 0
     for round_idx in range(1, max_rounds + 1):
         payload: dict[str, Any] = {
             "model": model,
@@ -855,17 +956,21 @@ async def one_request(
             default_delay_ms,
             jitter_ms=jitter_ms,
             rng=jitter_rng if jitter_ms > 0 else None,
-            failure_rng=failure_rng if tool_fail_prob > 0 else None,
+            failure_rng=failure_rng,
             exec_mode=tool_exec_mode,
             fail_rate=tool_fail_prob,
             max_retries=max_tool_retries_n,
             retry_backoff_ms=tool_retry_backoff,
+            tool_policies=tool_policies_map,
+            timeout_ms=tool_timeout,
         )
         round_wait_ms = tool_plan["wait_ms"]
         tool_attempts_total += tool_plan["attempts"]
         tool_retries_total += tool_plan["retries"]
         tool_failed_attempts_total += tool_plan["failed_attempts"]
         tool_failed_calls_total += tool_plan["failed_calls"]
+        tool_timeout_attempts_total += tool_plan["timeout_attempts"]
+        tool_timeout_calls_total += tool_plan["timeout_calls"]
         if round_wait_ms > 0:
             await asyncio.sleep(round_wait_ms / 1000.0)
             tool_wait_ms += round_wait_ms
@@ -881,7 +986,10 @@ async def one_request(
             })
             outcome = tool_plan["outcomes"].get(idx) or {}
             if outcome.get("failed"):
-                content = DEFAULT_TOOL_ERROR
+                if outcome.get("kind") == "timeout":
+                    content = DEFAULT_TOOL_TIMEOUT_ERROR
+                else:
+                    content = DEFAULT_TOOL_ERROR
             else:
                 content = results_map.get(call_name)
                 if not isinstance(content, str):
@@ -923,6 +1031,8 @@ async def one_request(
         "tool_retries": tool_retries_total,
         "tool_failed_calls": tool_failed_calls_total,
         "tool_failed_attempts": tool_failed_attempts_total,
+        "tool_timeout_attempts": tool_timeout_attempts_total,
+        "tool_timeout_calls": tool_timeout_calls_total,
         "rounds": rounds,
         "attempts": attempts_total,
         "retries": retries_total,
@@ -1299,6 +1409,8 @@ def summarize_level(
     tool_retries = sum(int(r.get("tool_retries", 0) or 0) for r in ok)
     tool_failed_calls = sum(int(r.get("tool_failed_calls", 0) or 0) for r in ok)
     tool_failed_attempts = sum(int(r.get("tool_failed_attempts", 0) or 0) for r in ok)
+    tool_timeout_attempts = sum(int(r.get("tool_timeout_attempts", 0) or 0) for r in ok)
+    tool_timeout_calls = sum(int(r.get("tool_timeout_calls", 0) or 0) for r in ok)
     rounds_vals = [max(1, int(r.get("rounds", 1) or 1)) for r in ok]
     tool_waits = [float(r.get("tool_wait_ms", 0.0) or 0.0) for r in ok]
     model_lats = [float(r.get("model_latency_ms", r.get("latency_ms", 0.0)) or 0.0) for r in ok]
@@ -1406,8 +1518,11 @@ def summarize_level(
         "tool_retries": tool_retries,
         "tool_failed_calls": tool_failed_calls,
         "tool_failed_attempts": tool_failed_attempts,
+        "tool_timeout_attempts": tool_timeout_attempts,
+        "tool_timeout_calls": tool_timeout_calls,
         "tool_retry_rate": round(tool_retries / tool_attempts, 4) if tool_attempts else 0.0,
         "tool_failure_rate": round(tool_failed_attempts / tool_attempts, 4) if tool_attempts else 0.0,
+        "tool_timeout_rate": round(tool_timeout_attempts / tool_attempts, 4) if tool_attempts else 0.0,
     }
     if load_mode == "open":
         level.update({
@@ -1618,11 +1733,13 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
                     tool_choice=spec["tool_choice"],
                     tool_results=spec["tool_results"],
                     tool_delays=spec.get("tool_delays"),
+                    tool_policies=spec.get("tool_policies"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
                     tool_fail_rate=getattr(args, "tool_fail_rate", 0.0),
                     max_tool_retries=getattr(args, "max_tool_retries", 0),
                     tool_retry_backoff_ms=getattr(args, "tool_retry_backoff_ms", 50.0),
+                    tool_timeout_ms=getattr(args, "tool_timeout_ms", 0.0),
                     tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
@@ -1699,11 +1816,13 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
                     tool_choice=spec["tool_choice"],
                     tool_results=spec["tool_results"],
                     tool_delays=spec.get("tool_delays"),
+                    tool_policies=spec.get("tool_policies"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
                     tool_fail_rate=getattr(args, "tool_fail_rate", 0.0),
                     max_tool_retries=getattr(args, "max_tool_retries", 0),
                     tool_retry_backoff_ms=getattr(args, "tool_retry_backoff_ms", 50.0),
+                    tool_timeout_ms=getattr(args, "tool_timeout_ms", 0.0),
                     tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
@@ -1801,11 +1920,13 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
                     tool_choice=spec["tool_choice"],
                     tool_results=spec["tool_results"],
                     tool_delays=spec.get("tool_delays"),
+                    tool_policies=spec.get("tool_policies"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
                     tool_fail_rate=getattr(args, "tool_fail_rate", 0.0),
                     max_tool_retries=getattr(args, "max_tool_retries", 0),
                     tool_retry_backoff_ms=getattr(args, "tool_retry_backoff_ms", 50.0),
+                    tool_timeout_ms=getattr(args, "tool_timeout_ms", 0.0),
                     tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
@@ -1990,6 +2111,7 @@ async def run(args: argparse.Namespace) -> int:
         "tool_fail_rate": float(getattr(args, "tool_fail_rate", 0.0) or 0.0),
         "max_tool_retries": int(getattr(args, "max_tool_retries", 0) or 0),
         "tool_retry_backoff_ms": float(getattr(args, "tool_retry_backoff_ms", 50.0) or 0.0),
+        "tool_timeout_ms": float(getattr(args, "tool_timeout_ms", 0.0) or 0.0) or None,
         "tool_exec_mode": getattr(args, "tool_exec_mode", "parallel"),
         "input_tokens_approx": args.input_tokens,
         "output_tokens": args.output_tokens,
@@ -2119,6 +2241,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="retries per failed simulated tool call (default 0: no tool retry); exhausted calls return an error result")
     ap.add_argument("--tool-retry-backoff-ms", type=float, default=50.0,
                     help="simulated fixed backoff between tool retries in ms (default 50; 0 disables wait)")
+    ap.add_argument("--tool-timeout-ms", type=float, default=0.0,
+                    help="global per-attempt tool timeout budget in ms; sampled delay above it fails as timeout and waits only the budget; 0 disables (per-tool policies may override)")
     ap.add_argument("--slo-ttft-ms", type=float, default=0.0,
                     help="optional TTFT SLO in ms; 0 disables SLO/goodput reporting")
     ap.add_argument("--slo-tpot-ms", type=float, default=0.0,
@@ -2178,6 +2302,8 @@ def main() -> int:
         raise SystemExit("--max-tool-retries must be >= 0")
     if args.tool_retry_backoff_ms < 0:
         raise SystemExit("--tool-retry-backoff-ms must be >= 0")
+    if args.tool_timeout_ms < 0:
+        raise SystemExit("--tool-timeout-ms must be >= 0")
     if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0 or args.slo_itl_p95_ms < 0:
         raise SystemExit("--slo-ttft-ms, --slo-tpot-ms and --slo-itl-p95-ms must be >= 0 (0 disables)")
     if args.slo_max_tool_failed_calls < -1 or args.slo_max_tool_retries < -1:

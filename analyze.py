@@ -156,6 +156,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             int(lv.get("tool_failed_calls", 0) or 0) > 0
             or int(lv.get("tool_retries", 0) or 0) > 0
             or int(lv.get("tool_failed_attempts", 0) or 0) > 0
+            or int(lv.get("tool_timeout_attempts", 0) or 0) > 0
+            or int(lv.get("tool_timeout_calls", 0) or 0) > 0
             for lv in r.get("levels", [])
         )
         for r in runs
@@ -223,6 +225,7 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "tool_fail_rate": r.get("tool_fail_rate"),
             "max_tool_retries": r.get("max_tool_retries"),
             "tool_retry_backoff_ms": r.get("tool_retry_backoff_ms"),
+            "tool_timeout_ms": r.get("tool_timeout_ms"),
             "tool_exec_mode": r.get("tool_exec_mode"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
@@ -306,7 +309,11 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         if has_tool_faults:
             failed_calls = int(peak.get("tool_failed_calls", 0) or 0)
             tool_retries = int(peak.get("tool_retries", 0) or 0)
-            row += f" {failed_calls} failed / {tool_retries} retry |"
+            timeout_calls = int(peak.get("tool_timeout_calls", 0) or 0)
+            failed_txt = f"{failed_calls} failed"
+            if timeout_calls > 0:
+                failed_txt += f" ({timeout_calls} timeout)"
+            row += f" {failed_txt} / {tool_retries} retry |"
         lines.append(row)
     lines.append("")
     notes: list[str] = []
@@ -328,11 +335,21 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             tool_retries = int(lv.get("tool_retries", 0) or 0)
             tool_failed_calls = int(lv.get("tool_failed_calls", 0) or 0)
             tool_failed_attempts = int(lv.get("tool_failed_attempts", 0) or 0)
-            if tool_attempts > 0 and (tool_retries > 0 or tool_failed_attempts > 0 or tool_failed_calls > 0):
+            tool_timeout_attempts = int(lv.get("tool_timeout_attempts", 0) or 0)
+            tool_timeout_calls = int(lv.get("tool_timeout_calls", 0) or 0)
+            if tool_attempts > 0 and (
+                tool_retries > 0 or tool_failed_attempts > 0 or tool_failed_calls > 0
+                or tool_timeout_attempts > 0 or tool_timeout_calls > 0
+            ):
                 rate = float(lv.get("tool_failure_rate", 0.0) or 0.0)
+                timeout_txt = ""
+                if tool_timeout_attempts > 0:
+                    timeout_rate = float(lv.get("tool_timeout_rate", 0.0) or 0.0)
+                    timeout_txt = f", {tool_timeout_calls} timeout calls, timeout {timeout_rate * 100:.1f}%"
                 notes.append(
                     f"- Tool faults ({tag} {level_label(key)}): {tool_failed_calls} final failed / "
-                    f"{tool_retries} retry / {tool_attempts} attempts (attempt failure {rate * 100:.1f}%)"
+                    f"{tool_retries} retry / {tool_attempts} attempts "
+                    f"(attempt failure {rate * 100:.1f}%{timeout_txt})"
                 )
         max_retries = r.get("max_retries")
         if isinstance(max_retries, int) and max_retries > 0:
@@ -344,14 +361,20 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             )
         tool_fail_rate = r.get("tool_fail_rate")
         tool_retry_cap = r.get("max_tool_retries")
-        if (isinstance(tool_fail_rate, (int, float)) and tool_fail_rate > 0) or (
-            isinstance(tool_retry_cap, int) and tool_retry_cap > 0
+        tool_timeout_ms = r.get("tool_timeout_ms")
+        if (
+            (isinstance(tool_fail_rate, (int, float)) and tool_fail_rate > 0)
+            or (isinstance(tool_retry_cap, int) and tool_retry_cap > 0)
+            or (isinstance(tool_timeout_ms, (int, float)) and tool_timeout_ms > 0)
         ):
-            notes.append(
+            policy_note = (
                 f"- Tool policy ({tag}): fail_rate={tool_fail_rate or 0}, "
                 f"max_tool_retries={tool_retry_cap or 0}, "
                 f"retry_backoff={r.get('tool_retry_backoff_ms', 0)} ms"
             )
+            if isinstance(tool_timeout_ms, (int, float)) and tool_timeout_ms > 0:
+                policy_note += f", timeout_ms={tool_timeout_ms:g}"
+            notes.append(policy_note)
     if notes:
         lines.extend(notes)
         lines.append("")

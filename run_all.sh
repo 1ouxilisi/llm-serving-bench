@@ -13,6 +13,7 @@
 #   SLO_TTFT_MS=0  SLO_TPOT_MS=0  SLO_ITL_P95_MS=0  (0 disables SLO/goodput columns)
 #   SLO_MAX_TOOL_FAILED_CALLS=-1  SLO_MAX_TOOL_RETRIES=-1  (per-request tool budgets for SLO; -1 disables, 0 requires none)
 #   TOOL_FAIL_RATE=0  MAX_TOOL_RETRIES=0  TOOL_RETRY_BACKOFF_MS=50  (simulated tool faults)
+#   TOOL_TIMEOUT_MS=0  (global per-attempt tool timeout budget in ms; 0 disables; JSONL tool_policies can override per tool)
 #   PROMPT_FILE=examples/replay_sample.jsonl  (optional JSONL workload replay; records may carry tools/tool_choice/tool_results; overrides synthetic prompts)
 #   MAX_TOOL_ROUNDS=1  (>1 feeds canned tool_results back after tool_calls and continues up to N rounds per prompt)
 #   TOOL_DELAY_MS=0  (simulated tool execution delay in ms between tool-loop rounds; record tool_delays overrides)
@@ -66,6 +67,7 @@ TOOL_DELAY_JITTER_MS="${TOOL_DELAY_JITTER_MS:-0}"
 TOOL_FAIL_RATE="${TOOL_FAIL_RATE:-0}"
 MAX_TOOL_RETRIES="${MAX_TOOL_RETRIES:-0}"
 TOOL_RETRY_BACKOFF_MS="${TOOL_RETRY_BACKOFF_MS:-50}"
+TOOL_TIMEOUT_MS="${TOOL_TIMEOUT_MS:-0}"
 TOOL_EXEC_MODE="${TOOL_EXEC_MODE:-parallel}"
 SEED="${SEED:-1234}"
 MAX_RETRIES="${MAX_RETRIES:-0}"
@@ -198,6 +200,9 @@ for tp in $TPS; do
     fi
     if [[ "$TOOL_DELAY_JITTER_MS" != "0" ]]; then
       bench_args+=(--tool-delay-jitter-ms "$TOOL_DELAY_JITTER_MS")
+    fi
+    if [[ "$TOOL_TIMEOUT_MS" != "0" ]]; then
+      bench_args+=(--tool-timeout-ms "$TOOL_TIMEOUT_MS")
     fi
     if [[ "$TOOL_EXEC_MODE" != "parallel" ]]; then
       bench_args+=(--tool-exec-mode "$TOOL_EXEC_MODE")
