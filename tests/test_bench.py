@@ -974,7 +974,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -1361,21 +1361,65 @@ def test_slo_itl_p95_goodput_and_timeseries():
     assert stability["slo_attainment_min"] == 0.0
 
 
+def test_slo_tool_budgets_goodput_and_timeseries():
+    results = [
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 1.0, "latency_ms": 200.0, "tokens": 10,
+         "tool_failed_calls": 0, "tool_retries": 1, "finished_s": 0.2},
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 1.0, "latency_ms": 300.0, "tokens": 10,
+         "tool_failed_calls": 1, "tool_retries": 2, "finished_s": 1.2},
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 1.0, "latency_ms": 300.0, "tokens": 10,
+         "tool_failed_calls": 0, "tool_retries": 0, "finished_s": 1.3},
+        {"ok": False, "err": "HTTP 500", "latency_ms": 50.0, "finished_s": 1.5},
+    ]
+    assert bench.summarize_level(2, results, 2.0, 10)["slo_attainment"] is None
+    s = bench.summarize_level(
+        2, results, 2.0, 10,
+        slo_max_tool_failed_calls=0, slo_max_tool_retries=1,
+    )
+    assert s["slo_max_tool_failed_calls"] == 0 and s["slo_max_tool_retries"] == 1
+    assert s["slo_ok"] == 2 and s["slo_attainment"] == 0.5 and s["goodput_rps"] == 1.0
+    s_retry = bench.summarize_level(2, results, 2.0, 10, slo_max_tool_retries=1)
+    assert s_retry["slo_max_tool_failed_calls"] is None
+    assert s_retry["slo_ok"] == 2 and s_retry["slo_attainment"] == 0.5
+    s_strict = bench.summarize_level(
+        2, results, 2.0, 10, slo_ttft_ms=100.0,
+        slo_max_tool_failed_calls=0, slo_max_tool_retries=1,
+    )
+    assert s_strict["slo_ok"] == 2
+
+    series, stability = bench.summarize_timeseries(
+        results, 1.0, 2.0, slo_max_tool_failed_calls=0, slo_max_tool_retries=1,
+    )
+    assert series[0]["n"] == 1 and series[0]["slo_attainment"] == 1.0
+    assert series[1]["n"] == 3 and series[1]["slo_attainment"] == 0.3333
+    assert stability["slo_attainment_min"] == 0.3333
+
+
 def test_report_slo_section():
     lv1 = _level(1, 100.0, 200.0, slo_attainment=1.0)
     lv4 = _level(4, 300.0, 500.0, slo_attainment=0.75)
     lv1["slo_itl_p95_ms"] = 25.0
     lv4["slo_itl_p95_ms"] = 25.0
+    lv1["slo_max_tool_failed_calls"] = 0
+    lv4["slo_max_tool_failed_calls"] = 0
+    lv1["slo_max_tool_retries"] = 1
+    lv4["slo_max_tool_retries"] = 1
     run = _fake_run("tp1_cache_on", [lv1, lv4])
     run["slo_ttft_ms"] = 500.0
     run["slo_tpot_ms"] = 5.0
     run["slo_itl_p95_ms"] = 25.0
+    run["slo_max_tool_failed_calls"] = 0
+    run["slo_max_tool_retries"] = 1
     report, summary = analyze.build_report([run])
     assert "SLO attain @peak" in report
     assert "## 5. SLO attainment & goodput" in report
     assert "ITL p95 <= 25 ms" in report
+    assert "tool failed calls <= 0" in report
+    assert "tool retries <= 1" in report
     assert summary["runs"][0]["slo_ttft_ms"] == 500.0
     assert summary["runs"][0]["slo_itl_p95_ms"] == 25.0
+    assert summary["runs"][0]["slo_max_tool_failed_calls"] == 0
+    assert summary["runs"][0]["slo_max_tool_retries"] == 1
     assert summary["runs"][0]["peak"]["slo_attainment"] == 0.75
 
 
@@ -1542,7 +1586,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -1598,7 +1642,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -1652,7 +1696,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
@@ -1738,7 +1782,7 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "tool_replay_sample.jsonl"
@@ -2064,7 +2108,7 @@ def test_end_to_end_mock_tool_delay_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["max_tool_rounds"] == 2 and data["tool_delay_ms"] == 10.0
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["tool_records"] == 2
@@ -2123,7 +2167,7 @@ def test_end_to_end_mock_tool_delay_jitter_sequential(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["tool_delay_jitter_ms"] == 5.0
         assert data["tool_exec_mode"] == "sequential"
         assert data["tool_delay_ms"] is None
@@ -2165,16 +2209,19 @@ def test_end_to_end_mock_tool_failure_retry(tmp_path):
              "--prompt-file", str(ROOT / "examples" / "tool_loop_delay_sample.jsonl"),
              "--max-tool-rounds", "2", "--tool-fail-rate", "1.0",
              "--max-tool-retries", "1", "--tool-retry-backoff-ms", "0",
+             "--slo-max-tool-failed-calls", "1", "--slo-max-tool-retries", "1",
              "--concurrency", "1", "--num-prompts", "4", "--output-tokens", "16",
              "--warmup", "0", "--tag", "mock_tool_fail_tp1_cache_on", "--out", str(out)],
             cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["tool_fail_rate"] == 1.0
         assert data["max_tool_retries"] == 1
         assert data["tool_retry_backoff_ms"] == 0.0
+        assert data["slo_max_tool_failed_calls"] == 1
+        assert data["slo_max_tool_retries"] == 1
         level = data["levels"][0]
         assert level["ok"] == 4 and level["fail"] == 0
         assert level["avg_rounds"] == 2.0 and level["tool_loop_requests"] == 4
@@ -2183,6 +2230,8 @@ def test_end_to_end_mock_tool_failure_retry(tmp_path):
         assert level["tool_failure_rate"] == 1.0 and level["tool_retry_rate"] == 0.5
         # Each call retried once with zero backoff: 2 x record delay (80/30 ms).
         assert level["avg_tool_wait_ms"] == 110.0
+        assert level["slo_max_tool_failed_calls"] == 1 and level["slo_max_tool_retries"] == 1
+        assert level["slo_attainment"] == 1.0 and level["goodput_rps"] > 0
 
         report_path = tmp_path / "report.md"
         proc2 = subprocess.run(
@@ -2197,9 +2246,12 @@ def test_end_to_end_mock_tool_failure_retry(tmp_path):
         assert "Tool faults (mock_tool_fail_tp1_cache_on c=1)" in report
         assert "attempt failure 100.0%" in report
         assert "Tool policy (mock_tool_fail_tp1_cache_on)" in report
+        assert "tool failed calls <= 1, tool retries <= 1" in report
         summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
         assert summary["runs"][0]["tool_fail_rate"] == 1.0
         assert summary["runs"][0]["max_tool_retries"] == 1
+        assert summary["runs"][0]["slo_max_tool_failed_calls"] == 1
+        assert summary["runs"][0]["slo_max_tool_retries"] == 1
         assert summary["runs"][0]["peak"]["tool_failed_calls"] == 4
     finally:
         server.terminate()
@@ -2233,7 +2285,7 @@ def test_end_to_end_mock_tool_loop_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["max_tool_rounds"] == 3
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["multi_turn_records"] == 1
@@ -2296,7 +2348,7 @@ def test_end_to_end_mock_retry_transient_failure(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         assert data["max_retries"] == 2
         assert data["retry_backoff_ms"] == 1.0 and data["retry_backoff_max_ms"] == 5.0
         level = data["levels"][0]
@@ -2400,7 +2452,7 @@ def test_end_to_end_mock_strict_stream_truncation(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         strict_data = json.loads(strict_out.read_text(encoding="utf-8"))
-        assert strict_data["schema_version"] == "2.15"
+        assert strict_data["schema_version"] == "2.16"
         assert strict_data["strict_stream"] is True
         strict_level = strict_data["levels"][0]
         assert strict_level["ok"] == 3 and strict_level["fail"] == 1
@@ -2473,7 +2525,7 @@ def test_end_to_end_mock_itl_samples(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.15"
+        assert data["schema_version"] == "2.16"
         level = data["levels"][0]
         assert level["ok"] == 2 and level["fail"] == 0
         assert level["itl_sample_count"] == 8

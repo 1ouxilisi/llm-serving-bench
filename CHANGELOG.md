@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.21.0 — 2026-12-28
+
+- `bench.py` 新增 `--slo-max-tool-failed-calls` 与 `--slo-max-tool-retries`（默认 -1 关闭，0 允许零失败/零重试）：单请求 `tool_failed_calls` 或 `tool_retries` 超过预算即判 SLO 未达标；任一预算启用即开启 SLO/goodput 统计，与 TTFT/TPOT/ITL p95 阈值同时生效。
+- `slo_attainment`、`goodput_rps`、时间桶 `slo_attainment` 与 soak `stability.slo_attainment_min` 同步按工具预算收紧；档位与顶层新增 `slo_max_tool_failed_calls` / `slo_max_tool_retries`；bench schema 升至 `2.16`，User-Agent 升至 `llm-serving-bench/2.16`（gate schema 保持 `1.5`）。
+- `analyze.py` 第 5 节 `SLO limits` 追加 `tool failed calls <= N`、`tool retries <= N`，summary run 保留两个预算字段；`run_all.sh` 新增 `SLO_MAX_TOOL_FAILED_CALLS` / `SLO_MAX_TOOL_RETRIES` 透传；Makefile 新增 `mock-tool-slo`；CI 新增工具预算 SLO 冒烟（PORT 18012）。
+- 测试增至 73 项（Linux 73 passed）：新增 `test_slo_tool_budgets_goodput_and_timeseries`（预算 SLO、仅重试预算、goodput 与时间桶）、扩展报告 limits 检查与工具失败 mock 端到端预算断言；全部 schema 断言更新至 2.16；README 新增 v0.21.0 章节并更新参数/环境变量/文件表/已知限制。
+
 ## v0.20.0 — 2026-12-28
 
 - `gate.py` 新增可选工具故障门禁：`--max-tool-failure-rate`（候选档位 `tool_failure_rate` 上限，0–1）、`--max-tool-retry-rate`（候选档位 `tool_retry_rate` 上限，0–1）与 `--max-tool-wait-increase-pct`（候选 `avg_tool_wait_ms` 相对基线涨幅上限，%）。启用工具故障率阈值时候选缺少对应字段或 `tool_attempts` 为 0 直接判失败；启用工具等待阈值时任一侧缺 `avg_tool_wait_ms` 判失败，基线 0 ms 且候选 0 ms 通过、候选 >0 ms 判失败。

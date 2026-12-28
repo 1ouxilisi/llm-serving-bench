@@ -227,6 +227,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
             "slo_itl_p95_ms": r.get("slo_itl_p95_ms"),
+            "slo_max_tool_failed_calls": r.get("slo_max_tool_failed_calls"),
+            "slo_max_tool_retries": r.get("slo_max_tool_retries"),
             "peak": peak,
             "error_breakdown": [
                 {"level": level_label(level_key(lv)), "error_kinds": lv.get("error_kinds")}
@@ -532,6 +534,10 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                     limits.append(f"TPOT <= {lv['slo_tpot_ms']:g} ms")
                 if lv.get("slo_itl_p95_ms") is not None:
                     limits.append(f"ITL p95 <= {lv['slo_itl_p95_ms']:g} ms")
+                if lv.get("slo_max_tool_failed_calls") is not None:
+                    limits.append(f"tool failed calls <= {lv['slo_max_tool_failed_calls']}")
+                if lv.get("slo_max_tool_retries") is not None:
+                    limits.append(f"tool retries <= {lv['slo_max_tool_retries']}")
                 lines.append(
                     f"| {r.get('tag', '-')} | {level_label(key)} | {', '.join(limits) or '-'} | "
                     f"{lv.get('goodput_rps', 0)} | {float(lv.get('slo_attainment', 0)) * 100:.1f}% |"

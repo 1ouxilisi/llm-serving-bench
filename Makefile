@@ -1,4 +1,4 @@
-.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-retry mock-truncated mock-soak mock-soak-itl mock-tool-fail dry-run gate gate-example gate-tool-fail
+.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-retry mock-truncated mock-soak mock-soak-itl mock-tool-fail mock-tool-slo dry-run gate gate-example gate-tool-fail
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -29,6 +29,9 @@ mock-tool-jitter:
 
 mock-tool-fail:
 	MOCK=1 PROMPT_FILE=examples/tool_loop_delay_sample.jsonl MAX_TOOL_ROUNDS=2 TOOL_FAIL_RATE=1 MAX_TOOL_RETRIES=1 TOOL_RETRY_BACKOFF_MS=0 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-fail PORT=18020 bash run_all.sh
+
+mock-tool-slo:
+	MOCK=1 PROMPT_FILE=examples/tool_loop_delay_sample.jsonl MAX_TOOL_ROUNDS=2 TOOL_FAIL_RATE=1 MAX_TOOL_RETRIES=1 TOOL_RETRY_BACKOFF_MS=0 SLO_MAX_TOOL_FAILED_CALLS=1 SLO_MAX_TOOL_RETRIES=1 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-slo PORT=18021 bash run_all.sh
 
 mock-retry:
 	MOCK=1 WARMUP=0 TPS=1 CONCURRENCY=1 NUM_PROMPTS=4 MAX_RETRIES=2 RETRY_BACKOFF_MS=1 RETRY_BACKOFF_MAX_MS=10 MOCK_FAIL_COUNT=2 MOCK_FAIL_STATUS=429 RESULTS_DIR=results/mock-retry PORT=18017 bash run_all.sh
