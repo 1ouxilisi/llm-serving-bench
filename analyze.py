@@ -151,6 +151,15 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             for lv in r.get("levels", []))
         for r in runs
     )
+    has_tool_faults = any(
+        any(
+            int(lv.get("tool_failed_calls", 0) or 0) > 0
+            or int(lv.get("tool_retries", 0) or 0) > 0
+            or int(lv.get("tool_failed_attempts", 0) or 0) > 0
+            for lv in r.get("levels", [])
+        )
+        for r in runs
+    )
     header = "| tag | model | prompt mode/style | peak output tok/s | tok/s/stream @peak | avg out tok @peak | peak at | TTFT p95 @peak | TPOT p50 @peak | error rate @peak |"
     divider = "|---|---|---|---|---|---|---|---|---|---|"
     if has_slo:
@@ -173,6 +182,9 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         divider += "---|"
     if has_itl:
         header += " ITL p95 @peak |"
+        divider += "---|"
+    if has_tool_faults:
+        header += " tool faults @peak |"
         divider += "---|"
     lines.extend(["## 1. Run summary", "", header, divider])
     run_summaries = []
@@ -208,6 +220,9 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "strict_stream": r.get("strict_stream"),
             "tool_delay_ms": r.get("tool_delay_ms"),
             "tool_delay_jitter_ms": r.get("tool_delay_jitter_ms"),
+            "tool_fail_rate": r.get("tool_fail_rate"),
+            "max_tool_retries": r.get("max_tool_retries"),
+            "tool_retry_backoff_ms": r.get("tool_retry_backoff_ms"),
             "tool_exec_mode": r.get("tool_exec_mode"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
@@ -286,6 +301,10 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             itl_val = peak.get("itl_p95_ms")
             itl_txt = f"{float(itl_val):.2f} ms" if isinstance(itl_val, (int, float)) else "n/a"
             row += f" {itl_txt} |"
+        if has_tool_faults:
+            failed_calls = int(peak.get("tool_failed_calls", 0) or 0)
+            tool_retries = int(peak.get("tool_retries", 0) or 0)
+            row += f" {failed_calls} failed / {tool_retries} retry |"
         lines.append(row)
     lines.append("")
     notes: list[str] = []
@@ -303,6 +322,16 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                 notes.append(
                     f"- Truncated streams ({tag} {level_label(key)}): {trunc}/{total} ({rate * 100:.1f}%)"
                 )
+            tool_attempts = int(lv.get("tool_attempts", 0) or 0)
+            tool_retries = int(lv.get("tool_retries", 0) or 0)
+            tool_failed_calls = int(lv.get("tool_failed_calls", 0) or 0)
+            tool_failed_attempts = int(lv.get("tool_failed_attempts", 0) or 0)
+            if tool_attempts > 0 and (tool_retries > 0 or tool_failed_attempts > 0 or tool_failed_calls > 0):
+                rate = float(lv.get("tool_failure_rate", 0.0) or 0.0)
+                notes.append(
+                    f"- Tool faults ({tag} {level_label(key)}): {tool_failed_calls} final failed / "
+                    f"{tool_retries} retry / {tool_attempts} attempts (attempt failure {rate * 100:.1f}%)"
+                )
         max_retries = r.get("max_retries")
         if isinstance(max_retries, int) and max_retries > 0:
             base = r.get("retry_backoff_ms")
@@ -310,6 +339,16 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             notes.append(
                 f"- Retry policy ({tag}): max_retries={max_retries}, "
                 f"backoff={base}–{cap} ms (exponential, capped)"
+            )
+        tool_fail_rate = r.get("tool_fail_rate")
+        tool_retry_cap = r.get("max_tool_retries")
+        if (isinstance(tool_fail_rate, (int, float)) and tool_fail_rate > 0) or (
+            isinstance(tool_retry_cap, int) and tool_retry_cap > 0
+        ):
+            notes.append(
+                f"- Tool policy ({tag}): fail_rate={tool_fail_rate or 0}, "
+                f"max_tool_retries={tool_retry_cap or 0}, "
+                f"retry_backoff={r.get('tool_retry_backoff_ms', 0)} ms"
             )
     if notes:
         lines.extend(notes)

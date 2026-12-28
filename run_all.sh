@@ -11,6 +11,7 @@
 #   PROMPT_STYLE=words|instruct  (real vLLM defaults to instruct; mock defaults to words)
 #   WARMUP=2  COOLDOWN=0  TAG_PREFIX=""  CONTINUE_ON_ERROR=0
 #   SLO_TTFT_MS=0  SLO_TPOT_MS=0  SLO_ITL_P95_MS=0  (0 disables SLO/goodput columns)
+#   TOOL_FAIL_RATE=0  MAX_TOOL_RETRIES=0  TOOL_RETRY_BACKOFF_MS=50  (simulated tool faults)
 #   PROMPT_FILE=examples/replay_sample.jsonl  (optional JSONL workload replay; records may carry tools/tool_choice/tool_results; overrides synthetic prompts)
 #   MAX_TOOL_ROUNDS=1  (>1 feeds canned tool_results back after tool_calls and continues up to N rounds per prompt)
 #   TOOL_DELAY_MS=0  (simulated tool execution delay in ms between tool-loop rounds; record tool_delays overrides)
@@ -59,6 +60,9 @@ PROMPT_FILE="${PROMPT_FILE:-}"
 MAX_TOOL_ROUNDS="${MAX_TOOL_ROUNDS:-1}"
 TOOL_DELAY_MS="${TOOL_DELAY_MS:-0}"
 TOOL_DELAY_JITTER_MS="${TOOL_DELAY_JITTER_MS:-0}"
+TOOL_FAIL_RATE="${TOOL_FAIL_RATE:-0}"
+MAX_TOOL_RETRIES="${MAX_TOOL_RETRIES:-0}"
+TOOL_RETRY_BACKOFF_MS="${TOOL_RETRY_BACKOFF_MS:-50}"
 TOOL_EXEC_MODE="${TOOL_EXEC_MODE:-parallel}"
 SEED="${SEED:-1234}"
 MAX_RETRIES="${MAX_RETRIES:-0}"
@@ -176,6 +180,7 @@ for tp in $TPS; do
       --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS"
       --warmup "$WARMUP" --cooldown "$COOLDOWN" --prompt-mode "$PROMPT_MODE"
       --prompt-style "$PROMPT_STYLE" --slo-ttft-ms "$SLO_TTFT_MS" --slo-tpot-ms "$SLO_TPOT_MS" --slo-itl-p95-ms "$SLO_ITL_P95_MS"
+      --tool-fail-rate "$TOOL_FAIL_RATE" --max-tool-retries "$MAX_TOOL_RETRIES" --tool-retry-backoff-ms "$TOOL_RETRY_BACKOFF_MS"
       --seed "$SEED" --tag "$tag" --out "$out"
     )
     if [[ -n "$PROMPT_FILE" ]]; then

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.19.0 — 2026-12-28
+
+- `bench.py` 多轮工具回路新增工具失败与重试模拟：`--tool-fail-rate`（每次工具尝试失败概率 0–1）、`--max-tool-retries`（每个失败调用最多重试次数）、`--tool-retry-backoff-ms`（重试前固定等待，默认 50 ms）。每次尝试重新采样延迟（含 `--tool-delay-jitter-ms`），重试次数与退避计入 `tool_wait_ms`；重试耗尽后把 `{"error":"tool_failed"}` 作为 `role=tool` 结果回填并继续下一轮模型请求；并行/串行语义仍按每轮全部调用总等待取 max/sum。
+- 请求新增 `tool_attempts` / `tool_retries` / `tool_failed_calls` / `tool_failed_attempts`；档位新增同名汇总与 `tool_retry_rate`、`tool_failure_rate`；顶层新增 `tool_fail_rate`、`max_tool_retries`、`tool_retry_backoff_ms`；schema 升至 `2.15`，User-Agent 升至 `llm-serving-bench/2.15`（gate schema 保持 `1.4`）。
+- `analyze.py` 在存在工具故障/重试时追加 `tool faults @peak` 列（`N failed / M retry`）与 `Tool faults`、`Tool policy` 说明，summary 保留新配置与统计字段。
+- `run_all.sh` 新增 `TOOL_FAIL_RATE` / `MAX_TOOL_RETRIES` / `TOOL_RETRY_BACKOFF_MS` 透传；Makefile 新增 `mock-tool-fail`；CI 新增工具失败重试冒烟步骤（PORT 18011）。
+- 测试增至 71 项（Linux 71 passed）：新增 `_simulate_tool_round` 全失败/无失败/无重试/部分失败确定性、档位工具故障汇总、`one_request` 耗尽后错误回填、报告故障列与 notes、mock 端到端；schema 断言更新至 2.15；README 更新 v0.19.0 章节与已知限制。
+
 ## v0.18.0 — 2026-12-28
 
 - `bench.py` 新增 `--slo-itl-p95-ms`：成功请求新增 `itl_p95_ms`（跨轮 ITL 列表的最近秩 p95）；`summarize_level` 与 `summarize_timeseries` 通过共用 `_meets_slo` 同时检查 TTFT、TPOT 与单请求 ITL p95，任一已启用指标超限即不算达标。启用该 SLO 时，没有 ITL 样本（如只有 1 个输出 token）的成功请求判未达标；未启用时行为不变。档位与顶层新增 `slo_itl_p95_ms`，`slo_attainment`/`goodput_rps`、时间桶 `slo_attainment`、soak `stability.slo_attainment_min` 同步生效；schema 升至 `2.14`，User-Agent 升至 `llm-serving-bench/2.14`（gate schema 保持 `1.4`）。

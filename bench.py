@@ -54,6 +54,9 @@ Notes:
   * Inter-token latency (ITL) is sampled from actual SSE token-chunk arrival
     times within each HTTP round; requests record itl_p95_ms and levels report
     itl_p50/p95/p99/max_ms and avg_itl_ms across successful requests.
+  * Tool calls can simulate failures: --tool-fail-rate injects per-attempt
+    failures, --max-tool-retries retries each call with --tool-retry-backoff-ms
+    backoff, and exhausted calls feed DEFAULT_TOOL_ERROR back to the model.
 """
 from __future__ import annotations
 
@@ -74,10 +77,11 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.14"
+SCHEMA_VERSION = "2.15"
 TOOL_EXEC_MODES = ("parallel", "sequential")
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_TOOL_RESULT = '{"ok":true}'
+DEFAULT_TOOL_ERROR = '{"error":"tool_failed"}'
 WORDS = (
     "system model token tensor router cache batch request latency throughput prompt "
     "context window kernel memory pipeline schedule inference paragraph answer evidence "
@@ -559,6 +563,95 @@ async def _stream_round(
         }
 
 
+def _simulate_tool_round(
+    tool_calls: dict[int, dict[str, Any]],
+    tool_delays: dict[str, float] | None,
+    default_delay_ms: float,
+    *,
+    jitter_ms: float = 0.0,
+    rng: random.Random | None = None,
+    failure_rng: random.Random | None = None,
+    exec_mode: str = "parallel",
+    fail_rate: float = 0.0,
+    max_retries: int = 0,
+    retry_backoff_ms: float = 0.0,
+) -> dict[str, Any]:
+    """Simulate one assistant turn's tool calls, failures and retries.
+
+    Each call's configured delay is sampled on every attempt (with optional
+    uniform ``+/- jitter_ms``). When ``fail_rate > 0`` each attempt fails with
+    that probability using ``failure_rng``; failed calls are retried up to
+    ``max_retries`` times with ``retry_backoff_ms`` between attempts. The wait
+    includes all attempt delays and retry backoffs; ``parallel`` takes the max
+    over calls and ``sequential`` sums them.
+    """
+    if exec_mode not in TOOL_EXEC_MODES:
+        raise ValueError(f"unknown tool exec mode: {exec_mode}")
+    delays_map = tool_delays if isinstance(tool_delays, dict) else {}
+    default_delay = max(0.0, float(default_delay_ms or 0.0))
+    jitter = max(0.0, float(jitter_ms or 0.0))
+    fail_prob = min(1.0, max(0.0, float(fail_rate or 0.0)))
+    retry_cap = max(0, int(max_retries or 0))
+    backoff = max(0.0, float(retry_backoff_ms or 0.0))
+    if jitter > 0 and rng is None:
+        rng = random.Random(0)
+    if fail_prob > 0 and failure_rng is None:
+        failure_rng = random.Random(0)
+
+    call_waits: list[float] = []
+    outcomes: dict[int, dict[str, Any]] = {}
+    for idx, call in sorted(tool_calls.items(), key=lambda kv: kv[0]):
+        call_name = (call or {}).get("name") or "tool"
+        raw_delay = delays_map.get(call_name)
+        if isinstance(raw_delay, (int, float)) and not isinstance(raw_delay, bool):
+            base = max(0.0, float(raw_delay))
+        else:
+            base = default_delay
+        attempts = 0
+        failed_attempts = 0
+        call_wait = 0.0
+        failed = False
+        while True:
+            attempts += 1
+            delay = base
+            if jitter > 0 and rng is not None:
+                delay = max(0.0, delay + rng.uniform(-jitter, jitter))
+            call_wait += delay
+            failed = bool(
+                fail_prob > 0 and failure_rng is not None
+                and failure_rng.random() < fail_prob
+            )
+            if failed:
+                failed_attempts += 1
+                if attempts <= retry_cap:
+                    call_wait += backoff
+                    continue
+            break
+        outcomes[idx] = {
+            "failed": failed,
+            "attempts": attempts,
+            "retries": attempts - 1,
+            "failed_attempts": failed_attempts,
+            "wait_ms": call_wait,
+        }
+        call_waits.append(call_wait)
+
+    if not call_waits:
+        round_wait = 0.0
+    elif exec_mode == "sequential":
+        round_wait = float(sum(call_waits))
+    else:
+        round_wait = float(max(call_waits))
+    return {
+        "wait_ms": round_wait,
+        "attempts": sum(o["attempts"] for o in outcomes.values()),
+        "retries": sum(o["retries"] for o in outcomes.values()),
+        "failed_attempts": sum(o["failed_attempts"] for o in outcomes.values()),
+        "failed_calls": sum(1 for o in outcomes.values() if o["failed"]),
+        "outcomes": outcomes,
+    }
+
+
 def _tool_round_wait_ms(
     tool_calls: dict[int, dict[str, Any]],
     tool_delays: dict[str, float] | None,
@@ -570,36 +663,19 @@ def _tool_round_wait_ms(
 ) -> float:
     """Return the simulated wait for one assistant turn's tool calls.
 
-    ``exec_mode="parallel"`` (default) treats calls in one assistant message as
-    executed concurrently and waits for the slowest call; ``"sequential"`` waits
-    for the sum of all calls. Unknown tools fall back to ``default_delay_ms``;
-    explicit record delays override the CLI default. When ``jitter_ms > 0`` each
-    call delay is perturbed by uniform ``[-jitter_ms, +jitter_ms]`` (clipped at
-    0) drawn from ``rng`` so results stay reproducible with a fixed seed.
+    Compatibility wrapper around ``_simulate_tool_round`` with failures disabled.
     """
-    if exec_mode not in TOOL_EXEC_MODES:
-        raise ValueError(f"unknown tool exec mode: {exec_mode}")
-    delays_map = tool_delays if isinstance(tool_delays, dict) else {}
-    default_delay = max(0.0, float(default_delay_ms or 0.0))
-    jitter = max(0.0, float(jitter_ms or 0.0))
-    if jitter > 0 and rng is None:
-        rng = random.Random(0)
-    round_delays: list[float] = []
-    for call in tool_calls.values():
-        call_name = (call or {}).get("name") or "tool"
-        raw_delay = delays_map.get(call_name)
-        if isinstance(raw_delay, (int, float)) and not isinstance(raw_delay, bool):
-            base = max(0.0, float(raw_delay))
-        else:
-            base = default_delay
-        if jitter > 0 and rng is not None:
-            base = max(0.0, base + rng.uniform(-jitter, jitter))
-        round_delays.append(base)
-    if not round_delays:
-        return 0.0
-    if exec_mode == "sequential":
-        return float(sum(round_delays))
-    return float(max(round_delays))
+    return float(_simulate_tool_round(
+        tool_calls,
+        tool_delays,
+        default_delay_ms,
+        jitter_ms=jitter_ms,
+        rng=rng,
+        exec_mode=exec_mode,
+        fail_rate=0.0,
+        max_retries=0,
+        retry_backoff_ms=0.0,
+    )["wait_ms"])
 
 
 async def one_request(
@@ -618,6 +694,9 @@ async def one_request(
     tool_delays: dict[str, float] | None = None,
     tool_delay_ms: float = 0.0,
     tool_delay_jitter_ms: float = 0.0,
+    tool_fail_rate: float = 0.0,
+    max_tool_retries: int = 0,
+    tool_retry_backoff_ms: float = 0.0,
     tool_exec_mode: str = "parallel",
     seed: int = 1234,
     request_index: int = 0,
@@ -652,13 +731,16 @@ async def one_request(
     missing [DONE] or finish_reason into a ``truncated`` failure; otherwise the
     request succeeds and ``stream_complete`` stays false for aggregation.
     ``itl_ms`` collects token-chunk inter-arrival intervals within each HTTP
-    round (tool-loop waits between rounds are excluded).
+    round (tool-loop waits between rounds are excluded). ``tool_fail_rate``
+    injects per-attempt tool failures, ``max_tool_retries`` retries each failed
+    call with ``tool_retry_backoff_ms`` between attempts, and an exhausted call
+    feeds ``DEFAULT_TOOL_ERROR`` back as the tool result.
     """
     url = chat_completions_url(base_url)
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.14"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.15"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -668,6 +750,10 @@ async def one_request(
     default_delay_ms = max(0.0, float(tool_delay_ms or 0.0))
     jitter_ms = max(0.0, float(tool_delay_jitter_ms or 0.0))
     jitter_rng = random.Random(int(seed) * 1_000_003 + int(request_index) * 7919 + 17)
+    failure_rng = random.Random(int(seed) * 1_000_003 + int(request_index) * 7919 + 29)
+    tool_fail_prob = min(1.0, max(0.0, float(tool_fail_rate or 0.0)))
+    max_tool_retries_n = max(0, int(max_tool_retries or 0))
+    tool_retry_backoff = max(0.0, float(tool_retry_backoff_ms or 0.0))
     max_retries_n = max(0, int(max_retries or 0))
     backoff_base_ms = max(0.0, float(retry_backoff_ms or 0.0))
     backoff_max_ms = max(0.0, float(retry_backoff_max_ms or 0.0))
@@ -684,6 +770,10 @@ async def one_request(
     finish_reason: str | None = None
     rounds = 0
     tool_wait_ms = 0.0
+    tool_attempts_total = 0
+    tool_retries_total = 0
+    tool_failed_attempts_total = 0
+    tool_failed_calls_total = 0
     for round_idx in range(1, max_rounds + 1):
         payload: dict[str, Any] = {
             "model": model,
@@ -753,14 +843,23 @@ async def one_request(
         total_tool_calls += len(tool_acc)
         if not tool_acc or round_idx >= max_rounds:
             break
-        round_wait_ms = _tool_round_wait_ms(
+        tool_plan = _simulate_tool_round(
             tool_acc,
             delays_map,
             default_delay_ms,
             jitter_ms=jitter_ms,
             rng=jitter_rng if jitter_ms > 0 else None,
+            failure_rng=failure_rng if tool_fail_prob > 0 else None,
             exec_mode=tool_exec_mode,
+            fail_rate=tool_fail_prob,
+            max_retries=max_tool_retries_n,
+            retry_backoff_ms=tool_retry_backoff,
         )
+        round_wait_ms = tool_plan["wait_ms"]
+        tool_attempts_total += tool_plan["attempts"]
+        tool_retries_total += tool_plan["retries"]
+        tool_failed_attempts_total += tool_plan["failed_attempts"]
+        tool_failed_calls_total += tool_plan["failed_calls"]
         if round_wait_ms > 0:
             await asyncio.sleep(round_wait_ms / 1000.0)
             tool_wait_ms += round_wait_ms
@@ -774,9 +873,13 @@ async def one_request(
                 "type": "function",
                 "function": {"name": call_name, "arguments": call["arguments"]},
             })
-            content = results_map.get(call_name)
-            if not isinstance(content, str):
-                content = DEFAULT_TOOL_RESULT
+            outcome = tool_plan["outcomes"].get(idx) or {}
+            if outcome.get("failed"):
+                content = DEFAULT_TOOL_ERROR
+            else:
+                content = results_map.get(call_name)
+                if not isinstance(content, str):
+                    content = DEFAULT_TOOL_RESULT
             tool_messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
         chat_messages.append({
             "role": "assistant",
@@ -810,6 +913,10 @@ async def one_request(
         "prompt_tokens": prompt_tokens,
         "token_source": "usage" if all_usage else "chunks",
         "tool_calls": total_tool_calls,
+        "tool_attempts": tool_attempts_total,
+        "tool_retries": tool_retries_total,
+        "tool_failed_calls": tool_failed_calls_total,
+        "tool_failed_attempts": tool_failed_attempts_total,
         "rounds": rounds,
         "attempts": attempts_total,
         "retries": retries_total,
@@ -1180,6 +1287,10 @@ def summarize_level(
     n = len(results)
     tool_calls_total = sum(int(r.get("tool_calls", 0) or 0) for r in ok)
     tool_requests = sum(1 for r in ok if int(r.get("tool_calls", 0) or 0) > 0)
+    tool_attempts = sum(int(r.get("tool_attempts", 0) or 0) for r in ok)
+    tool_retries = sum(int(r.get("tool_retries", 0) or 0) for r in ok)
+    tool_failed_calls = sum(int(r.get("tool_failed_calls", 0) or 0) for r in ok)
+    tool_failed_attempts = sum(int(r.get("tool_failed_attempts", 0) or 0) for r in ok)
     rounds_vals = [max(1, int(r.get("rounds", 1) or 1)) for r in ok]
     tool_waits = [float(r.get("tool_wait_ms", 0.0) or 0.0) for r in ok]
     model_lats = [float(r.get("model_latency_ms", r.get("latency_ms", 0.0)) or 0.0) for r in ok]
@@ -1264,6 +1375,12 @@ def summarize_level(
         "avg_tool_wait_ms": round(sum(tool_waits) / len(ok), 1) if ok else 0.0,
         "avg_model_latency_ms": round(sum(model_lats) / len(ok), 1) if ok else 0.0,
         "avg_model_tpot_ms": round(sum(model_tpots) / len(model_tpots), 2) if model_tpots else None,
+        "tool_attempts": tool_attempts,
+        "tool_retries": tool_retries,
+        "tool_failed_calls": tool_failed_calls,
+        "tool_failed_attempts": tool_failed_attempts,
+        "tool_retry_rate": round(tool_retries / tool_attempts, 4) if tool_attempts else 0.0,
+        "tool_failure_rate": round(tool_failed_attempts / tool_attempts, 4) if tool_attempts else 0.0,
     }
     if load_mode == "open":
         level.update({
@@ -1453,6 +1570,9 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
                     tool_delays=spec.get("tool_delays"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
+                    tool_fail_rate=getattr(args, "tool_fail_rate", 0.0),
+                    max_tool_retries=getattr(args, "max_tool_retries", 0),
+                    tool_retry_backoff_ms=getattr(args, "tool_retry_backoff_ms", 50.0),
                     tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
@@ -1527,6 +1647,9 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
                     tool_delays=spec.get("tool_delays"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
+                    tool_fail_rate=getattr(args, "tool_fail_rate", 0.0),
+                    max_tool_retries=getattr(args, "max_tool_retries", 0),
+                    tool_retry_backoff_ms=getattr(args, "tool_retry_backoff_ms", 50.0),
                     tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
@@ -1622,6 +1745,9 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
                     tool_delays=spec.get("tool_delays"),
                     tool_delay_ms=getattr(args, "tool_delay_ms", 0.0),
                     tool_delay_jitter_ms=getattr(args, "tool_delay_jitter_ms", 0.0),
+                    tool_fail_rate=getattr(args, "tool_fail_rate", 0.0),
+                    max_tool_retries=getattr(args, "max_tool_retries", 0),
+                    tool_retry_backoff_ms=getattr(args, "tool_retry_backoff_ms", 50.0),
                     tool_exec_mode=getattr(args, "tool_exec_mode", "parallel"),
                     seed=getattr(args, "seed", 1234),
                     request_index=i,
@@ -1799,6 +1925,9 @@ async def run(args: argparse.Namespace) -> int:
         "strict_stream": bool(getattr(args, "strict_stream", False)),
         "tool_delay_ms": float(getattr(args, "tool_delay_ms", 0.0) or 0.0) or None,
         "tool_delay_jitter_ms": float(getattr(args, "tool_delay_jitter_ms", 0.0) or 0.0) or None,
+        "tool_fail_rate": float(getattr(args, "tool_fail_rate", 0.0) or 0.0),
+        "max_tool_retries": int(getattr(args, "max_tool_retries", 0) or 0),
+        "tool_retry_backoff_ms": float(getattr(args, "tool_retry_backoff_ms", 50.0) or 0.0),
         "tool_exec_mode": getattr(args, "tool_exec_mode", "parallel"),
         "input_tokens_approx": args.input_tokens,
         "output_tokens": args.output_tokens,
@@ -1916,6 +2045,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="uniform per-call jitter (+/- ms) applied to simulated tool delays, clipped at 0 and deterministic per request from --seed (default 0)")
     ap.add_argument("--tool-exec-mode", choices=TOOL_EXEC_MODES, default="parallel",
                     help="how multiple tool calls in one assistant turn are simulated: parallel=max delay (default), sequential=sum of delays")
+    ap.add_argument("--tool-fail-rate", type=float, default=0.0,
+                    help="simulated per-attempt tool failure probability in [0, 1] (default 0: never fail)")
+    ap.add_argument("--max-tool-retries", type=int, default=0,
+                    help="retries per failed simulated tool call (default 0: no tool retry); exhausted calls return an error result")
+    ap.add_argument("--tool-retry-backoff-ms", type=float, default=50.0,
+                    help="simulated fixed backoff between tool retries in ms (default 50; 0 disables wait)")
     ap.add_argument("--slo-ttft-ms", type=float, default=0.0,
                     help="optional TTFT SLO in ms; 0 disables SLO/goodput reporting")
     ap.add_argument("--slo-tpot-ms", type=float, default=0.0,
@@ -1965,6 +2100,12 @@ def main() -> int:
         raise SystemExit("--tool-delay-ms must be >= 0")
     if args.tool_delay_jitter_ms < 0:
         raise SystemExit("--tool-delay-jitter-ms must be >= 0")
+    if not 0.0 <= args.tool_fail_rate <= 1.0:
+        raise SystemExit("--tool-fail-rate must be between 0 and 1")
+    if args.max_tool_retries < 0:
+        raise SystemExit("--max-tool-retries must be >= 0")
+    if args.tool_retry_backoff_ms < 0:
+        raise SystemExit("--tool-retry-backoff-ms must be >= 0")
     if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0 or args.slo_itl_p95_ms < 0:
         raise SystemExit("--slo-ttft-ms, --slo-tpot-ms and --slo-itl-p95-ms must be >= 0 (0 disables)")
     args.prompt_records = None
