@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.20.0 — 2026-12-28
+
+- `gate.py` 新增可选工具故障门禁：`--max-tool-failure-rate`（候选档位 `tool_failure_rate` 上限，0–1）、`--max-tool-retry-rate`（候选档位 `tool_retry_rate` 上限，0–1）与 `--max-tool-wait-increase-pct`（候选 `avg_tool_wait_ms` 相对基线涨幅上限，%）。启用工具故障率阈值时候选缺少对应字段或 `tool_attempts` 为 0 直接判失败；启用工具等待阈值时任一侧缺 `avg_tool_wait_ms` 判失败，基线 0 ms 且候选 0 ms 通过、候选 >0 ms 判失败。
+- gate Markdown 阈值行与表格追加 `tool failure rate` / `tool retry rate` / `avg tool wait ms`；JSON `thresholds` 记录三项新阈值，gate schema 升至 `1.5`（bench schema 仍为 `2.15`）。
+- Makefile 新增 `gate-tool-fail`（基于 `make mock-tool-fail` 产物自比）；CI 回归门禁冒烟追加工具失败 mock 的 `--max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 --max-tool-wait-increase-pct 100` 检查；README 新增 v0.20.0 章节并更新文件表/验证/已知限制。
+- 测试增至 72 项（Linux 72 passed）：新增 `test_gate_tool_fault_checks`，覆盖三项阈值通过、超限失败、旧结果缺字段失败、无工具尝试保护、零基线处理与 CLI 透传；gate schema 断言更新至 1.5。
+
 ## v0.19.0 — 2026-12-28
 
 - `bench.py` 多轮工具回路新增工具失败与重试模拟：`--tool-fail-rate`（每次工具尝试失败概率 0–1）、`--max-tool-retries`（每个失败调用最多重试次数）、`--tool-retry-backoff-ms`（重试前固定等待，默认 50 ms）。每次尝试重新采样延迟（含 `--tool-delay-jitter-ms`），重试次数与退避计入 `tool_wait_ms`；重试耗尽后把 `{"error":"tool_failed"}` 作为 `role=tool` 结果回填并继续下一轮模型请求；并行/串行语义仍按每轮全部调用总等待取 max/sum。

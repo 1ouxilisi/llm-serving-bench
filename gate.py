@@ -8,6 +8,8 @@ Compares a candidate run against a baseline at each common load level
   * TPOT p95 increase
   * candidate error rate ceiling
   * optional candidate retry-rate and truncated-stream-rate ceilings
+  * optional candidate tool failure/retry-rate ceilings and tool-wait increase check
+    when benchmarks carried simulated tool failures (v0.19+ tool-loop runs)
   * optional candidate ITL p95 / max ceilings when benchmarks carried ITL samples
   * optional SLO attainment drop when both runs used --slo-ttft-ms/--slo-tpot-ms
   * optional soak stability checks when levels carry --bucket-seconds data:
@@ -43,6 +45,9 @@ METRIC_LABELS = {
     "error_rate": "error rate",
     "retry_rate": "retry rate",
     "truncated_rate": "truncated rate",
+    "tool_failure_rate": "tool failure rate",
+    "tool_retry_rate": "tool retry rate",
+    "avg_tool_wait_ms": "avg tool wait ms",
     "itl_p95_ms": "ITL p95 ms",
     "itl_max_ms": "ITL max ms",
     "slo_attainment": "SLO attainment",
@@ -162,6 +167,9 @@ def evaluate_gate(
     max_error_rate: float = 0.01,
     max_retry_rate: float | None = None,
     max_truncated_rate: float | None = None,
+    max_tool_failure_rate: float | None = None,
+    max_tool_retry_rate: float | None = None,
+    max_tool_wait_increase_pct: float | None = None,
     max_itl_p95_ms: float | None = None,
     max_itl_max_ms: float | None = None,
     max_slo_drop_points: float | None = None,
@@ -326,6 +334,100 @@ def evaluate_gate(
                     "truncated_rate", b_trunc, None, passed=False,
                     detail="candidate truncated_rate is missing (run bench.py v0.14+ to track stream completion)",
                     threshold=max_truncated_rate,
+                ))
+
+        # Tool failure/retry rates: candidate absolute ceilings (optional).
+        # Missing fields on pre-v0.19 results, or a workload with zero tool
+        # attempts, fails loudly when the threshold is enabled.
+        if max_tool_failure_rate is not None or max_tool_retry_rate is not None:
+            b_attempts_raw = b.get("tool_attempts")
+            k_attempts_raw = k.get("tool_attempts")
+            k_attempts = float(k_attempts_raw) if isinstance(k_attempts_raw, (int, float)) else None
+            for metric, threshold in (
+                ("tool_failure_rate", max_tool_failure_rate),
+                ("tool_retry_rate", max_tool_retry_rate),
+            ):
+                if threshold is None:
+                    continue
+                b_raw = b.get(metric)
+                k_raw = k.get(metric)
+                b_val = float(b_raw) if isinstance(b_raw, (int, float)) else None
+                if not isinstance(k_raw, (int, float)):
+                    checks.append(_check(
+                        metric, b_val, None, passed=False,
+                        detail=f"candidate {metric} is missing (run bench.py v0.19+ with a tool-loop workload)",
+                        threshold=threshold,
+                    ))
+                elif k_attempts is None:
+                    checks.append(_check(
+                        metric, b_val, float(k_raw), passed=False,
+                        detail="candidate tool_attempts is missing (run bench.py v0.19+ with a tool-loop workload)",
+                        threshold=threshold,
+                    ))
+                elif k_attempts <= 0:
+                    checks.append(_check(
+                        metric, b_val, float(k_raw), passed=False,
+                        detail="candidate tool_attempts is 0 (tool thresholds require a tool-loop workload with simulated tool calls)",
+                        threshold=threshold,
+                    ))
+                else:
+                    k_val = float(k_raw)
+                    rate_pass = k_val <= float(threshold)
+                    rate_detail = (
+                        f"{k_val * 100:.2f}% > allowed {threshold * 100:.2f}%"
+                        if not rate_pass
+                        else f"{k_val * 100:.2f}% <= allowed {threshold * 100:.2f}%"
+                    )
+                    checks.append(_check(
+                        metric, b_val, k_val, passed=rate_pass, detail=rate_detail,
+                        delta_pp=(k_val - b_val) * 100.0 if b_val is not None else None,
+                        threshold=threshold,
+                    ))
+
+        # Tool wait increase: relative latency regression on tool-loop levels
+        # (optional). Missing values fail loudly; 0 ms baselines cannot use %.
+        if max_tool_wait_increase_pct is not None:
+            b_wait_raw = b.get("avg_tool_wait_ms")
+            k_wait_raw = k.get("avg_tool_wait_ms")
+            b_wait = float(b_wait_raw) if isinstance(b_wait_raw, (int, float)) else None
+            k_wait = float(k_wait_raw) if isinstance(k_wait_raw, (int, float)) else None
+            if k_wait is None:
+                checks.append(_check(
+                    "avg_tool_wait_ms", b_wait, None, passed=False,
+                    detail="candidate avg_tool_wait_ms is missing (run bench.py with a tool-loop/tool-delay workload)",
+                    threshold=max_tool_wait_increase_pct,
+                ))
+            elif b_wait is None:
+                checks.append(_check(
+                    "avg_tool_wait_ms", None, k_wait, passed=False,
+                    detail="baseline avg_tool_wait_ms is missing; cannot compute tool wait regression",
+                    threshold=max_tool_wait_increase_pct,
+                ))
+            elif b_wait == 0:
+                if k_wait == 0:
+                    checks.append(_check(
+                        "avg_tool_wait_ms", b_wait, k_wait, passed=True,
+                        detail="both baseline and candidate avg_tool_wait_ms are 0.0 ms",
+                        threshold=max_tool_wait_increase_pct,
+                    ))
+                else:
+                    checks.append(_check(
+                        "avg_tool_wait_ms", b_wait, k_wait, passed=False,
+                        detail=f"baseline avg_tool_wait_ms is 0; candidate {k_wait:.1f} ms cannot be compared as a percentage",
+                        threshold=max_tool_wait_increase_pct,
+                    ))
+            else:
+                d_wait = pct_change(b_wait, k_wait)
+                wait_pass = d_wait <= float(max_tool_wait_increase_pct)
+                wait_detail = (
+                    f"increase {d_wait:.1f}% > allowed {max_tool_wait_increase_pct:.1f}%"
+                    if not wait_pass
+                    else f"increase {d_wait:.1f}% <= allowed {max_tool_wait_increase_pct:.1f}%"
+                )
+                checks.append(_check(
+                    "avg_tool_wait_ms", b_wait, k_wait, passed=wait_pass,
+                    detail=wait_detail, delta_pct=d_wait,
+                    threshold=max_tool_wait_increase_pct,
                 ))
 
         # ITL ceilings: candidate absolute health (optional). Missing ITL
@@ -598,6 +700,9 @@ def evaluate_gate(
         "max_error_rate": max_error_rate,
         "max_retry_rate": max_retry_rate,
         "max_truncated_rate": max_truncated_rate,
+        "max_tool_failure_rate": max_tool_failure_rate,
+        "max_tool_retry_rate": max_tool_retry_rate,
+        "max_tool_wait_increase_pct": max_tool_wait_increase_pct,
         "max_itl_p95_ms": max_itl_p95_ms,
         "max_itl_max_ms": max_itl_max_ms,
         "max_slo_drop_points": max_slo_drop_points,
@@ -612,7 +717,7 @@ def evaluate_gate(
         "allow_missing": allow_missing,
     }
     return {
-        "schema_version": "1.4",
+        "schema_version": "1.5",
         "baseline": {
             "path": baseline_path,
             "tag": base_run.get("tag"),
@@ -640,7 +745,8 @@ def _fmt_value(metric: str, value: Any) -> str:
     if not isinstance(value, (int, float)):
         return "n/a"
     if metric in (
-        "error_rate", "retry_rate", "truncated_rate", "slo_attainment",
+        "error_rate", "retry_rate", "truncated_rate",
+        "tool_failure_rate", "tool_retry_rate", "slo_attainment",
         "stability_max_error_rate", "stability_slo_attainment_min",
     ):
         return f"{value * 100:.2f}%"
@@ -657,7 +763,8 @@ def _fmt_value(metric: str, value: Any) -> str:
 
 def _fmt_delta(metric: str, ch: dict[str, Any]) -> str:
     if metric in (
-        "error_rate", "retry_rate", "truncated_rate", "slo_attainment",
+        "error_rate", "retry_rate", "truncated_rate",
+        "tool_failure_rate", "tool_retry_rate", "slo_attainment",
         "output_tps_drift_pct", "ttft_p95_drift_pct",
         "output_tps_cv_pct", "stability_max_error_rate", "stability_slo_attainment_min",
         "server_prefix_cache_hit_rate", "server_kv_cache_usage_max",
@@ -681,8 +788,13 @@ def _fmt_threshold(metric: str, threshold: Any) -> str:
         return f"increase <= {threshold:.1f}%"
     if metric in ("itl_p95_ms", "itl_max_ms"):
         return f"<= {threshold:.2f} ms"
-    if metric in ("error_rate", "retry_rate", "truncated_rate"):
+    if metric in (
+        "error_rate", "retry_rate", "truncated_rate",
+        "tool_failure_rate", "tool_retry_rate",
+    ):
         return f"{threshold * 100:.2f}% max"
+    if metric == "avg_tool_wait_ms":
+        return f"increase <= {threshold:.1f}%"
     if metric == "slo_attainment":
         return f"drop <= {threshold:.1f}pp"
     if metric == "output_tps_drift_pct":
@@ -726,6 +838,12 @@ def render_markdown(result: dict[str, Any]) -> str:
         lines[-1] += f"; candidate retry rate <= {th['max_retry_rate'] * 100:.2f}%"
     if th.get("max_truncated_rate") is not None:
         lines[-1] += f"; candidate truncated rate <= {th['max_truncated_rate'] * 100:.2f}%"
+    if th.get("max_tool_failure_rate") is not None:
+        lines[-1] += f"; candidate tool failure rate <= {th['max_tool_failure_rate'] * 100:.2f}%"
+    if th.get("max_tool_retry_rate") is not None:
+        lines[-1] += f"; candidate tool retry rate <= {th['max_tool_retry_rate'] * 100:.2f}%"
+    if th.get("max_tool_wait_increase_pct") is not None:
+        lines[-1] += f"; avg tool wait increase <= {th['max_tool_wait_increase_pct']:.1f}%"
     if th.get("max_itl_p95_ms") is not None:
         lines[-1] += f"; candidate ITL p95 <= {th['max_itl_p95_ms']:.2f} ms"
     if th.get("max_itl_max_ms") is not None:
@@ -792,6 +910,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="optional max fraction of candidate requests that retried (0-1)")
     ap.add_argument("--max-truncated-rate", type=float, default=None,
                     help="optional max fraction of candidate requests with truncated streams (0-1)")
+    ap.add_argument("--max-tool-failure-rate", type=float, default=None,
+                    help="optional max candidate tool-attempt failure rate (0-1; requires v0.19+ tool-loop run with tool attempts)")
+    ap.add_argument("--max-tool-retry-rate", type=float, default=None,
+                    help="optional max candidate tool-attempt retry rate (0-1; requires v0.19+ tool-loop run with tool attempts)")
+    ap.add_argument("--max-tool-wait-increase-pct", type=float, default=None,
+                    help="optional max candidate avg_tool_wait_ms increase vs baseline in %%")
     ap.add_argument("--max-itl-p95-ms", type=float, default=None,
                     help="optional max candidate inter-token latency p95 in ms")
     ap.add_argument("--max-itl-max-ms", type=float, default=None,
@@ -836,6 +960,9 @@ def main(argv: list[str] | None = None) -> int:
         max_error_rate=args.max_error_rate,
         max_retry_rate=args.max_retry_rate,
         max_truncated_rate=args.max_truncated_rate,
+        max_tool_failure_rate=args.max_tool_failure_rate,
+        max_tool_retry_rate=args.max_tool_retry_rate,
+        max_tool_wait_increase_pct=args.max_tool_wait_increase_pct,
         max_itl_p95_ms=args.max_itl_p95_ms,
         max_itl_max_ms=args.max_itl_max_ms,
         max_slo_drop_points=args.max_slo_drop_points,

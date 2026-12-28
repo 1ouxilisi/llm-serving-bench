@@ -601,7 +601,7 @@ def test_gate_server_side_checks():
     assert ok["passed"] is True
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
     assert {"server_prefix_cache_hit_rate", "server_kv_cache_usage_max", "server_preemptions"} <= metrics
-    assert ok["schema_version"] == "1.4"
+    assert ok["schema_version"] == "1.5"
     md = gate.render_markdown(ok)
     assert "server prefix cache hit rate" in md and "50.0%" in md
 
@@ -630,7 +630,7 @@ def test_gate_retry_and_truncated_rate_checks(tmp_path):
     cand["levels"][0].update({"retry_rate": 0.25, "truncated_rate": 0.05})
     ok = gate.evaluate_gate(base, cand, max_retry_rate=0.5, max_truncated_rate=0.1)
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.4"
+    assert ok["schema_version"] == "1.5"
     assert ok["thresholds"]["max_retry_rate"] == 0.5
     assert ok["thresholds"]["max_truncated_rate"] == 0.1
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
@@ -687,7 +687,7 @@ def test_gate_itl_checks(tmp_path):
     cand = _with_itl(6.0, 9.0)
     ok = gate.evaluate_gate(base, cand, max_itl_p95_ms=10.0, max_itl_max_ms=12.0)
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.4"
+    assert ok["schema_version"] == "1.5"
     assert ok["thresholds"]["max_itl_p95_ms"] == 10.0
     assert ok["thresholds"]["max_itl_max_ms"] == 12.0
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
@@ -727,9 +727,103 @@ def test_gate_itl_checks(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.4"
+    assert saved["schema_version"] == "1.5"
     assert saved["thresholds"]["max_itl_p95_ms"] == 10.0
     assert saved["thresholds"]["max_itl_max_ms"] == 12.0
+
+
+def test_gate_tool_fault_checks(tmp_path):
+    def _with_tools(failure, retry, wait, attempts=16):
+        run = _fake_run("tool_fail", [_level(1, 100.0, 200.0)])
+        run["levels"][0].update({
+            "tool_attempts": attempts,
+            "tool_retries": int(round(attempts * retry)),
+            "tool_failed_calls": 0,
+            "tool_failed_attempts": int(round(attempts * failure)),
+            "tool_failure_rate": failure,
+            "tool_retry_rate": retry,
+            "avg_tool_wait_ms": wait,
+        })
+        return run
+
+    base = _with_tools(0.125, 0.0625, 100.0)
+    cand = _with_tools(0.25, 0.125, 120.0)
+    ok = gate.evaluate_gate(
+        base, cand,
+        max_tool_failure_rate=0.3, max_tool_retry_rate=0.2,
+        max_tool_wait_increase_pct=25.0,
+    )
+    assert ok["passed"] is True
+    assert ok["schema_version"] == "1.5"
+    assert ok["thresholds"]["max_tool_failure_rate"] == 0.3
+    assert ok["thresholds"]["max_tool_retry_rate"] == 0.2
+    assert ok["thresholds"]["max_tool_wait_increase_pct"] == 25.0
+    metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
+    assert {"tool_failure_rate", "tool_retry_rate", "avg_tool_wait_ms"} <= metrics
+    md = gate.render_markdown(ok)
+    assert "candidate tool failure rate <= 30.00%" in md
+    assert "candidate tool retry rate <= 20.00%" in md
+    assert "avg tool wait increase <= 25.0%" in md
+    assert "| c=1 | tool failure rate | 12.50% | 25.00% | +12.50pp | 30.00% max | PASS |" in md
+    assert "| c=1 | tool retry rate | 6.25% | 12.50% | +6.25pp | 20.00% max | PASS |" in md
+    assert "| c=1 | avg tool wait ms | 100.00 | 120.00 | +20.0% | increase <= 25.0% | PASS |" in md
+
+    bad = _with_tools(0.6, 0.5, 200.0)
+    res = gate.evaluate_gate(
+        base, bad,
+        max_tool_failure_rate=0.3, max_tool_retry_rate=0.2,
+        max_tool_wait_increase_pct=25.0,
+    )
+    assert res["passed"] is False
+    failed = {f["metric"] for f in res["failures"]}
+    assert {"tool_failure_rate", "tool_retry_rate", "avg_tool_wait_ms"} <= failed
+    md_bad = gate.render_markdown(res)
+    assert "tool failure rate: 60.00% > allowed 30.00%" in md_bad
+    assert "tool retry rate: 50.00% > allowed 20.00%" in md_bad
+    assert "avg tool wait ms: increase 100.0% > allowed 25.0%" in md_bad
+
+    legacy = _fake_run("tool_fail", [_level(1, 100.0, 200.0)])
+    missing = gate.evaluate_gate(
+        legacy, legacy,
+        max_tool_failure_rate=0.3, max_tool_retry_rate=0.2,
+        max_tool_wait_increase_pct=25.0,
+    )
+    assert missing["passed"] is False
+    assert any("candidate tool_failure_rate is missing" in f["detail"] for f in missing["failures"])
+    assert any("candidate tool_retry_rate is missing" in f["detail"] for f in missing["failures"])
+    assert any("candidate avg_tool_wait_ms is missing" in f["detail"] for f in missing["failures"])
+
+    no_tools = _with_tools(0.0, 0.0, 0.0, attempts=0)
+    zero = gate.evaluate_gate(base, no_tools, max_tool_failure_rate=0.3, max_tool_retry_rate=0.2)
+    assert zero["passed"] is False
+    zero_failed = {f["metric"]: f["detail"] for f in zero["failures"]}
+    assert "tool_attempts is 0" in zero_failed["tool_failure_rate"]
+    assert "tool_attempts is 0" in zero_failed["tool_retry_rate"]
+
+    zero_base = _with_tools(0.0, 0.0, 0.0, attempts=0)
+    zero_pass = gate.evaluate_gate(zero_base, no_tools, max_tool_wait_increase_pct=25.0)
+    assert zero_pass["passed"] is True
+    zero_bad = gate.evaluate_gate(zero_base, cand, max_tool_wait_increase_pct=25.0)
+    assert zero_bad["passed"] is False
+    assert any("baseline avg_tool_wait_ms is 0" in f["detail"] for f in zero_bad["failures"])
+
+    base_path = tmp_path / "base.json"
+    cand_path = tmp_path / "cand.json"
+    base_path.write_text(json.dumps(base), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand), encoding="utf-8")
+    out_json = tmp_path / "gate.json"
+    rc = gate.main([
+        "--baseline", str(base_path), "--candidate", str(cand_path),
+        "--max-tool-failure-rate", "0.3", "--max-tool-retry-rate", "0.2",
+        "--max-tool-wait-increase-pct", "25",
+        "--json-out", str(out_json),
+    ])
+    assert rc == 0
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["schema_version"] == "1.5"
+    assert saved["thresholds"]["max_tool_failure_rate"] == 0.3
+    assert saved["thresholds"]["max_tool_retry_rate"] == 0.2
+    assert saved["thresholds"]["max_tool_wait_increase_pct"] == 25.0
 
 
 def test_gate_stability_checks():
