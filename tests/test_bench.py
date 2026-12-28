@@ -601,7 +601,7 @@ def test_gate_server_side_checks():
     assert ok["passed"] is True
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
     assert {"server_prefix_cache_hit_rate", "server_kv_cache_usage_max", "server_preemptions"} <= metrics
-    assert ok["schema_version"] == "1.9"
+    assert ok["schema_version"] == "1.10"
     md = gate.render_markdown(ok)
     assert "server prefix cache hit rate" in md and "50.0%" in md
 
@@ -630,7 +630,7 @@ def test_gate_retry_and_truncated_rate_checks(tmp_path):
     cand["levels"][0].update({"retry_rate": 0.25, "truncated_rate": 0.05})
     ok = gate.evaluate_gate(base, cand, max_retry_rate=0.5, max_truncated_rate=0.1)
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.9"
+    assert ok["schema_version"] == "1.10"
     assert ok["thresholds"]["max_retry_rate"] == 0.5
     assert ok["thresholds"]["max_truncated_rate"] == 0.1
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
@@ -687,7 +687,7 @@ def test_gate_itl_checks(tmp_path):
     cand = _with_itl(6.0, 9.0)
     ok = gate.evaluate_gate(base, cand, max_itl_p95_ms=10.0, max_itl_max_ms=12.0)
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.9"
+    assert ok["schema_version"] == "1.10"
     assert ok["thresholds"]["max_itl_p95_ms"] == 10.0
     assert ok["thresholds"]["max_itl_max_ms"] == 12.0
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
@@ -727,7 +727,7 @@ def test_gate_itl_checks(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.9"
+    assert saved["schema_version"] == "1.10"
     assert saved["thresholds"]["max_itl_p95_ms"] == 10.0
     assert saved["thresholds"]["max_itl_max_ms"] == 12.0
 
@@ -754,7 +754,7 @@ def test_gate_tool_fault_checks(tmp_path):
         max_tool_wait_increase_pct=25.0,
     )
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.9"
+    assert ok["schema_version"] == "1.10"
     assert ok["thresholds"]["max_tool_failure_rate"] == 0.3
     assert ok["thresholds"]["max_tool_retry_rate"] == 0.2
     assert ok["thresholds"]["max_tool_wait_increase_pct"] == 25.0
@@ -820,7 +820,7 @@ def test_gate_tool_fault_checks(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.9"
+    assert saved["schema_version"] == "1.10"
     assert saved["thresholds"]["max_tool_failure_rate"] == 0.3
     assert saved["thresholds"]["max_tool_retry_rate"] == 0.2
     assert saved["thresholds"]["max_tool_wait_increase_pct"] == 25.0
@@ -2881,7 +2881,7 @@ def test_gate_tool_timeout_rate_check(tmp_path):
     base = _with_timeout(0.125, 0.0625, 0.125)
     cand = _with_timeout(0.25, 0.125, 0.25)
     ok = gate.evaluate_gate(base, cand, max_tool_timeout_rate=0.3)
-    assert ok["passed"] is True and ok["schema_version"] == "1.9"
+    assert ok["passed"] is True and ok["schema_version"] == "1.10"
     assert ok["thresholds"]["max_tool_timeout_rate"] == 0.3
     md = gate.render_markdown(ok)
     assert "candidate tool timeout rate <= 30.00%" in md
@@ -2915,7 +2915,7 @@ def test_gate_tool_timeout_rate_check(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.9"
+    assert saved["schema_version"] == "1.10"
     assert saved["thresholds"]["max_tool_timeout_rate"] == 0.3
 
 
@@ -2985,7 +2985,7 @@ def test_end_to_end_mock_tool_timeout_policy(tmp_path):
         )
         assert proc3.returncode == 0, proc3.stderr + proc3.stdout
         saved = json.loads(gate_json.read_text(encoding="utf-8"))
-        assert saved["schema_version"] == "1.9"
+        assert saved["schema_version"] == "1.10"
         assert saved["thresholds"]["max_tool_timeout_rate"] == 0.7
         assert saved["passed"] is True
     finally:
@@ -3193,7 +3193,7 @@ def test_end_to_end_mock_tool_retry_policy(tmp_path):
         )
         assert proc3.returncode == 0, proc3.stderr + proc3.stdout
         saved = json.loads(gate_json.read_text(encoding="utf-8"))
-        assert saved["schema_version"] == "1.9" and saved["passed"] is True
+        assert saved["schema_version"] == "1.10" and saved["passed"] is True
     finally:
         server.terminate()
         try:
@@ -3430,7 +3430,7 @@ def test_end_to_end_mock_tool_exponential_backoff(tmp_path):
         )
         assert proc3.returncode == 0, proc3.stderr + proc3.stdout
         saved = json.loads(gate_json.read_text(encoding="utf-8"))
-        assert saved["schema_version"] == "1.9" and saved["passed"] is True
+        assert saved["schema_version"] == "1.10" and saved["passed"] is True
     finally:
         server.terminate()
         try:
@@ -3625,7 +3625,7 @@ def test_gate_tool_deadline_rate_check(tmp_path):
     base = _with_deadline(0.125, 0.0625, 0.25)
     cand = _with_deadline(0.25, 0.125, 0.5)
     ok = gate.evaluate_gate(base, cand, max_tool_deadline_rate=0.6)
-    assert ok["passed"] is True and ok["schema_version"] == "1.9"
+    assert ok["passed"] is True and ok["schema_version"] == "1.10"
     assert ok["thresholds"]["max_tool_deadline_rate"] == 0.6
     md = gate.render_markdown(ok)
     assert "candidate tool deadline rate <= 60.00%" in md
@@ -3659,7 +3659,7 @@ def test_gate_tool_deadline_rate_check(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.9"
+    assert saved["schema_version"] == "1.10"
     assert saved["thresholds"]["max_tool_deadline_rate"] == 0.6
 
 
@@ -3704,7 +3704,7 @@ def test_gate_per_tool_limits(tmp_path):
         "get_weather:retry_rate=0.25",
         "lookup_order:timeout_rate=0.0",
     ])
-    assert ok["passed"] is True and ok["schema_version"] == "1.9"
+    assert ok["passed"] is True and ok["schema_version"] == "1.10"
     assert ok["thresholds"]["tool_limits"] == [
         {"tool": "get_weather", "metric": "deadline_rate", "threshold": 0.5},
         {"tool": "lookup_order", "metric": "failure_rate", "threshold": 0.25},
@@ -3784,7 +3784,7 @@ def test_gate_per_tool_limits(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.9" and saved["passed"] is True
+    assert saved["schema_version"] == "1.10" and saved["passed"] is True
     assert saved["thresholds"]["tool_limits"][0] == {
         "tool": "get_weather", "metric": "deadline_rate", "threshold": 0.5,
     }
@@ -3892,7 +3892,7 @@ def test_end_to_end_mock_tool_deadline(tmp_path):
         )
         assert proc3.returncode == 0, proc3.stderr + proc3.stdout
         saved = json.loads(gate_json.read_text(encoding="utf-8"))
-        assert saved["schema_version"] == "1.9" and saved["passed"] is True
+        assert saved["schema_version"] == "1.10" and saved["passed"] is True
     finally:
         server.terminate()
         try:
@@ -3949,7 +3949,7 @@ def test_gate_per_tool_wait_limits(tmp_path):
         "get_weather:max_call_wait_ms=70",
         "lookup_order:max_call_wait_ms=12",
     ])
-    assert ok["passed"] is True and ok["schema_version"] == "1.9"
+    assert ok["passed"] is True and ok["schema_version"] == "1.10"
     assert ok["thresholds"]["tool_limits"] == [
         {"tool": "get_weather", "metric": "avg_wait_ms", "threshold": 50.0},
         {"tool": "get_weather", "metric": "max_call_wait_ms", "threshold": 70.0},
@@ -3990,6 +3990,101 @@ def test_gate_per_tool_wait_limits(tmp_path):
     assert any(".calls is 0" in f["detail"] for f in zero_res["failures"])
     with pytest.raises(ValueError, match="latency limit must be >= 0"):
         gate.evaluate_gate(base, cand, tool_limits=["get_weather:avg_wait_ms=-1"])
+
+
+def test_gate_slo_failure_limits(tmp_path):
+    def _run(counts, n=10):
+        run = _fake_run("slo_fail_gate", [_level(1, 100.0, 200.0, n=n, slo_attainment=1.0)])
+        if counts is not None:
+            run["levels"][0]["slo_fail_counts"] = counts
+        return run
+
+    base = _run({"ttft_ms": 1, "request_failed": 2})
+    cand = _run({"ttft_ms": 2, "request_failed": 0})
+    specs = [
+        "ttft_ms=0.2",
+        "request_failed=0.05",
+        "tool[get_weather].max_call_wait_ms=0",
+        "tool_stats=0",
+    ]
+    ok = gate.evaluate_gate(base, cand, slo_failure_limits=specs)
+    assert ok["passed"] is True and ok["schema_version"] == "1.10"
+    assert ok["thresholds"]["slo_failure_limits"] == [
+        {"reason": "ttft_ms", "threshold": 0.2},
+        {"reason": "request_failed", "threshold": 0.05},
+        {"reason": "tool[get_weather].max_call_wait_ms", "threshold": 0.0},
+        {"reason": "tool_stats", "threshold": 0.0},
+    ]
+    md = gate.render_markdown(ok)
+    assert "SLO failure rates: ttft_ms <= 20.00%, request_failed <= 5.00%" in md
+    assert "tool[get_weather].max_call_wait_ms <= 0.00%, tool_stats <= 0.00%" in md
+    assert "| c=1 | SLO failure ttft_ms | 10.00% | 20.00% | +10.00pp | 20.00% max | PASS |" in md
+    assert "| c=1 | SLO failure request_failed | 20.00% | 0.00% | -20.00pp | 5.00% max | PASS |" in md
+    assert "| c=1 | SLO failure tool[get_weather].max_call_wait_ms | 0.00% | 0.00% | +0.00pp | 0.00% max | PASS |" in md
+
+    bad = _run({"ttft_ms": 5, "request_failed": 3})
+    res = gate.evaluate_gate(base, bad, slo_failure_limits=["ttft_ms=0.2", "request_failed=0.05"])
+    assert res["passed"] is False
+    assert {f["metric"] for f in res["failures"]} == {
+        "slo_fail[ttft_ms]", "slo_fail[request_failed]",
+    }
+    assert "SLO failure ttft_ms: 50.00% > allowed 20.00%" in gate.render_markdown(res)
+
+    # Pre-v0.30 levels have no slo_fail_counts; enabled limits fail loudly.
+    legacy = _run(None)
+    legacy_res = gate.evaluate_gate(legacy, legacy, slo_failure_limits=["ttft_ms=0.2"])
+    assert legacy_res["passed"] is False
+    assert any(
+        "candidate slo_fail_counts is missing (run bench.py v0.30+" in f["detail"]
+        for f in legacy_res["failures"]
+    )
+
+    # Zero requests in the candidate level cannot produce a failure rate.
+    zero = _run({"ttft_ms": 0})
+    zero["levels"][0]["n"] = 0
+    zero_res = gate.evaluate_gate(base, zero, slo_failure_limits=["ttft_ms=0.2"])
+    assert zero_res["passed"] is False
+    assert any("candidate n is missing or 0" in f["detail"] for f in zero_res["failures"])
+
+    for spec, msg in [
+        ("bogus=0.1", "reason must be one of"),
+        ("ttft_ms", "expected REASON=RATE"),
+        ("tool[].failed_calls=0", r"expected tool\[TOOL\].METRIC"),
+        ("tool[get_weather].foo=0", "tool metric must be one of"),
+        ("ttft_ms=1.5", "rate must be between 0 and 1"),
+        ("ttft_ms=nan", "rate must be between 0 and 1"),
+        ("ttft_ms=abc", "rate is not a number"),
+    ]:
+        with pytest.raises(ValueError, match=msg):
+            gate.parse_slo_failure_limits([spec])
+    with pytest.raises(ValueError, match="duplicate --slo-fail-limit for ttft_ms"):
+        gate.parse_slo_failure_limits(["ttft_ms=0.1", "ttft_ms=0.2"])
+
+    base_path = tmp_path / "base.json"
+    cand_path = tmp_path / "cand.json"
+    base_path.write_text(json.dumps(base), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand), encoding="utf-8")
+    out_json = tmp_path / "gate.json"
+    rc = gate.main([
+        "--baseline", str(base_path), "--candidate", str(cand_path),
+        "--slo-fail-limit", "ttft_ms=0.2", "--json-out", str(out_json),
+    ])
+    assert rc == 0
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["passed"] is True and saved["schema_version"] == "1.10"
+    assert saved["thresholds"]["slo_failure_limits"] == [{"reason": "ttft_ms", "threshold": 0.2}]
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(json.dumps(bad), encoding="utf-8")
+    rc_bad = gate.main([
+        "--baseline", str(base_path), "--candidate", str(bad_path),
+        "--slo-fail-limit", "ttft_ms=0.2",
+    ])
+    assert rc_bad == 2
+    rc_invalid = gate.main([
+        "--baseline", str(base_path), "--candidate", str(cand_path),
+        "--slo-fail-limit", "bogus=0.2",
+    ])
+    assert rc_invalid == 1
 
 
 def test_one_request_tool_stats_and_breakdown(monkeypatch):

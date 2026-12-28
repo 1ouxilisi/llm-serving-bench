@@ -1,4 +1,4 @@
-.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-retry mock-truncated mock-soak mock-soak-itl mock-tool-fail mock-tool-slo mock-tool-timeout mock-tool-retry-policy mock-tool-exp-backoff mock-tool-deadline dry-run gate gate-example gate-tool-fail gate-tool-timeout gate-tool-retry-policy gate-tool-exp-backoff gate-tool-deadline
+.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-retry mock-truncated mock-soak mock-soak-itl mock-tool-fail mock-tool-slo mock-tool-timeout mock-tool-retry-policy mock-tool-exp-backoff mock-tool-deadline dry-run gate gate-example gate-tool-fail gate-tool-timeout gate-tool-retry-policy gate-tool-exp-backoff gate-tool-deadline gate-tool-slo
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -80,3 +80,6 @@ gate-tool-deadline:
 
 gate-tool-exp-backoff:
 	python3 gate.py --baseline results/mock-tool-exp-backoff/mock_tp1_cache_on.json --candidate results/mock-tool-exp-backoff/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.75 --max-tool-wait-increase-pct 0 --out results/mock-tool-exp-backoff/gate.md --json-out results/mock-tool-exp-backoff/gate.json
+
+gate-tool-slo:
+	python3 gate.py --baseline results/mock-tool-slo/mock_tp1_cache_on.json --candidate results/mock-tool-slo/mock_tp1_cache_on.json --slo-fail-limit request_failed=0 --slo-fail-limit tool[get_weather].max_call_wait_ms=0 --out results/mock-tool-slo/gate.md --json-out results/mock-tool-slo/gate.json

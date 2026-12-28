@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.31.0 — 2026-12-28
+
+- `gate.py` 新增可重复 `--slo-fail-limit REASON=RATE`（RATE 0–1）：基于 v0.30 档位 `slo_fail_counts` 按 `count / n` 对指定 SLO 失败原因设候选绝对上限；`REASON` 支持 `ttft_ms`、`tpot_ms`、`itl_p95_ms`、`tool_failed_calls`、`tool_retries`、`tool_stats`、`request_failed` 与 `tool[TOOL].METRIC`（`failed_calls`/`retries`/`timeout_calls`/`deadline_calls`/`max_call_wait_ms`）。
+- `parse_slo_failure_limits` 校验格式、未知原因/指标、空工具名、非数值、NaN/inf、超出 0–1 与重复原因；候选缺少 `slo_fail_counts`（提示需 bench.py v0.30+ 且启用 SLO）或 `n<=0` 判失败；未出现在计数器的失败原因按 0 计；基线带同名字段时输出 delta 百分点。
+- 检查指标名 `slo_fail[REASON]`；Markdown 阈值行追加 `SLO failure rates: ...`，表格与失败明细使用 `SLO failure ...` 标签和百分比格式；JSON `thresholds.slo_failure_limits` 保存解析结果；gate schema 升至 `1.10`（bench schema 保持 `2.24`）。
+- Makefile 新增 `gate-tool-slo`（对 `results/mock-tool-slo` 自检 `request_failed=0` 与 `tool[get_weather].max_call_wait_ms=0`），CI 门禁冒烟同步执行；测试增至 102 项（Linux 102 passed）：新增 `test_gate_slo_failure_limits`（多原因通过、超限、缺失原因按 0、旧结果缺字段、零样本、非法/重复参数与 CLI 成功/失败），全部 gate schema 断言更新至 1.10；README 新增 v0.31.0 章节并更新文件表、验证与已知限制。
+
 ## v0.30.0 — 2026-12-28
 
 - `bench.py` 新增 `_slo_failure_reasons` 统一收集失败条件，`_meets_slo` 改为 `not _slo_failure_reasons(...)` 保持原判定；`summarize_level` 在启用 SLO 时新增档位 `slo_fail_counts`（`dict[str, int]`，键排序）：`ttft_ms`、`tpot_ms`、`itl_p95_ms`、`tool_failed_calls`、`tool_retries`、`tool_stats`、`tool[TOOL].METRIC` 与 HTTP 失败请求的 `request_failed`；未启用 SLO 为 `null`，全部达标为 `{}`。

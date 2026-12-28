@@ -87,6 +87,59 @@ def parse_tool_limits(specs: list[str] | None) -> list[dict[str, Any]]:
     return parsed
 
 
+SLO_FAILURE_REASONS = (
+    "ttft_ms", "tpot_ms", "itl_p95_ms",
+    "tool_failed_calls", "tool_retries", "tool_stats", "request_failed",
+)
+SLO_TOOL_FAILURE_METRICS = (
+    "failed_calls", "retries", "timeout_calls", "deadline_calls", "max_call_wait_ms",
+)
+
+
+def parse_slo_failure_limits(specs: list[str] | None) -> list[dict[str, Any]]:
+    """Parse repeatable REASON=RATE ceilings for slo_fail_counts rates."""
+    parsed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in specs or []:
+        text = str(raw).strip()
+        if not text or "=" not in text:
+            raise ValueError(
+                f"invalid --slo-fail-limit {raw!r}: expected REASON=RATE"
+            )
+        reason, _, right = text.partition("=")
+        reason = reason.strip()
+        if not reason:
+            raise ValueError(f"invalid --slo-fail-limit {raw!r}: reason is empty")
+        if reason not in SLO_FAILURE_REASONS:
+            if not reason.startswith("tool[") or "]." not in reason:
+                raise ValueError(
+                    f"invalid --slo-fail-limit {raw!r}: reason must be one of "
+                    f"{', '.join(SLO_FAILURE_REASONS)} or tool[TOOL].METRIC"
+                )
+            rest = reason[len("tool["):]
+            tool_name, _, metric = rest.partition("].")
+            if not tool_name or not metric:
+                raise ValueError(
+                    f"invalid --slo-fail-limit {raw!r}: expected tool[TOOL].METRIC"
+                )
+            if metric not in SLO_TOOL_FAILURE_METRICS:
+                raise ValueError(
+                    f"invalid --slo-fail-limit {raw!r}: tool metric must be one of "
+                    f"{', '.join(SLO_TOOL_FAILURE_METRICS)}"
+                )
+        try:
+            value = float(right.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid --slo-fail-limit {raw!r}: rate is not a number") from exc
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ValueError(f"invalid --slo-fail-limit {raw!r}: rate must be between 0 and 1")
+        if reason in seen:
+            raise ValueError(f"duplicate --slo-fail-limit for {reason}")
+        seen.add(reason)
+        parsed.append({"reason": reason, "threshold": value})
+    return parsed
+
+
 def _tool_limit_metric_name(tool_name: str, metric: str) -> str:
     return f"tool[{tool_name}].{metric}"
 
@@ -99,13 +152,17 @@ def _is_tool_limit_wait_metric(metric: str) -> bool:
     return metric.startswith("tool[") and metric.endswith("_ms")
 
 
+def _is_slo_fail_metric(metric: str) -> bool:
+    return metric.startswith("slo_fail[") and metric.endswith("]")
+
+
 def _is_rate_metric(metric: str) -> bool:
     return metric in (
         "error_rate", "retry_rate", "truncated_rate",
         "tool_failure_rate", "tool_retry_rate", "tool_timeout_rate",
         "tool_deadline_rate", "slo_attainment",
         "stability_max_error_rate", "stability_slo_attainment_min",
-    ) or _is_tool_limit_rate_metric(metric)
+    ) or _is_tool_limit_rate_metric(metric) or _is_slo_fail_metric(metric)
 
 
 METRIC_LABELS = {
@@ -248,6 +305,7 @@ def evaluate_gate(
     max_itl_p95_ms: float | None = None,
     max_itl_max_ms: float | None = None,
     max_slo_drop_points: float | None = None,
+    slo_failure_limits: list[str] | None = None,
     max_output_tps_drift_pct: float | None = 15.0,
     max_ttft_p95_drift_pct: float | None = 25.0,
     max_output_tps_cv_pct: float | None = None,
@@ -261,6 +319,7 @@ def evaluate_gate(
     candidate_path: str = "",
 ) -> dict[str, Any]:
     parsed_tool_limits = parse_tool_limits(tool_limits)
+    parsed_slo_failure_limits = parse_slo_failure_limits(slo_failure_limits)
     base_map = level_map(base_run)
     cand_map = level_map(cand_run)
     common = sorted(set(base_map) & set(cand_map), key=level_sort_key)
@@ -718,6 +777,76 @@ def evaluate_gate(
                 threshold=max_slo_drop_points,
             ))
 
+        # SLO failure attribution ceilings (optional, repeatable REASON=RATE).
+        # Rates are slo_fail_counts[reason] / n on the candidate level; a
+        # missing slo_fail_counts field or n == 0 fails loudly.
+        if parsed_slo_failure_limits:
+            b_counts = b.get("slo_fail_counts")
+            k_counts = k.get("slo_fail_counts")
+            b_n = b.get("n")
+            k_n = k.get("n")
+            for item in parsed_slo_failure_limits:
+                reason = item["reason"]
+                threshold = item["threshold"]
+                check_metric = f"slo_fail[{reason}]"
+                b_rate: float | None = None
+                if (
+                    isinstance(b_counts, dict)
+                    and isinstance(b_n, (int, float))
+                    and not isinstance(b_n, bool)
+                    and b_n > 0
+                ):
+                    b_count = b_counts.get(reason, 0)
+                    if (
+                        isinstance(b_count, (int, float))
+                        and not isinstance(b_count, bool)
+                        and b_count >= 0
+                    ):
+                        b_rate = float(b_count) / float(b_n)
+                if not isinstance(k_counts, dict):
+                    checks.append(_check(
+                        check_metric, b_rate, None, passed=False,
+                        detail="candidate slo_fail_counts is missing (run bench.py v0.30+ with SLO enabled)",
+                        threshold=threshold,
+                    ))
+                    continue
+                if (
+                    not isinstance(k_n, (int, float))
+                    or isinstance(k_n, bool)
+                    or k_n <= 0
+                ):
+                    checks.append(_check(
+                        check_metric, b_rate, None, passed=False,
+                        detail="candidate n is missing or 0; cannot compute SLO failure rate",
+                        threshold=threshold,
+                    ))
+                    continue
+                k_count = k_counts.get(reason, 0)
+                if (
+                    isinstance(k_count, bool)
+                    or not isinstance(k_count, (int, float))
+                    or k_count < 0
+                ):
+                    checks.append(_check(
+                        check_metric, b_rate, None, passed=False,
+                        detail=f"candidate slo_fail_counts[{reason!r}] is invalid",
+                        threshold=threshold,
+                    ))
+                    continue
+                k_rate = float(k_count) / float(k_n)
+                rate_pass = k_rate <= float(threshold)
+                rate_detail = (
+                    f"{k_rate * 100:.2f}% > allowed {threshold * 100:.2f}%"
+                    if not rate_pass
+                    else f"{k_rate * 100:.2f}% <= allowed {threshold * 100:.2f}%"
+                )
+                checks.append(_check(
+                    check_metric, b_rate, k_rate, passed=rate_pass,
+                    detail=rate_detail,
+                    delta_pp=(k_rate - b_rate) * 100.0 if b_rate is not None else None,
+                    threshold=threshold,
+                ))
+
         # Soak stability: candidate absolute health during the level (only when
         # the candidate level carries --bucket-seconds stability data).
         b_stab = b.get("stability") if isinstance(b.get("stability"), dict) else {}
@@ -931,6 +1060,7 @@ def evaluate_gate(
         "max_itl_p95_ms": max_itl_p95_ms,
         "max_itl_max_ms": max_itl_max_ms,
         "max_slo_drop_points": max_slo_drop_points,
+        "slo_failure_limits": parsed_slo_failure_limits,
         "max_output_tps_drift_pct": max_output_tps_drift_pct,
         "max_ttft_p95_drift_pct": max_ttft_p95_drift_pct,
         "max_output_tps_cv_pct": max_output_tps_cv_pct,
@@ -942,7 +1072,7 @@ def evaluate_gate(
         "allow_missing": allow_missing,
     }
     return {
-        "schema_version": "1.9",
+        "schema_version": "1.10",
         "baseline": {
             "path": baseline_path,
             "tag": base_run.get("tag"),
@@ -1013,7 +1143,7 @@ def _fmt_threshold(metric: str, threshold: Any) -> str:
         "error_rate", "retry_rate", "truncated_rate",
         "tool_failure_rate", "tool_retry_rate", "tool_timeout_rate",
         "tool_deadline_rate",
-    ) or _is_tool_limit_rate_metric(metric):
+    ) or _is_tool_limit_rate_metric(metric) or _is_slo_fail_metric(metric):
         return f"{threshold * 100:.2f}% max"
     if _is_tool_limit_wait_metric(metric):
         return f"<= {threshold:.1f} ms"
@@ -1038,6 +1168,12 @@ def _fmt_threshold(metric: str, threshold: Any) -> str:
     if metric == "server_preemptions":
         return f"<= {threshold:.0f}"
     return str(threshold)
+
+
+def _metric_label(metric: str) -> str:
+    if _is_slo_fail_metric(metric):
+        return "SLO failure " + metric[len("slo_fail["):-1]
+    return METRIC_LABELS.get(metric, metric)
 
 
 def render_markdown(result: dict[str, Any]) -> str:
@@ -1088,6 +1224,13 @@ def render_markdown(result: dict[str, Any]) -> str:
         lines[-1] += f"; candidate ITL max <= {th['max_itl_max_ms']:.2f} ms"
     if th.get("max_slo_drop_points") is not None:
         lines[-1] += f"; SLO attainment drop <= {th['max_slo_drop_points']:.1f}pp"
+    slo_fail_limits = th.get("slo_failure_limits") or []
+    if slo_fail_limits:
+        parts = [
+            f"{item['reason']} <= {item['threshold'] * 100:.2f}%"
+            for item in slo_fail_limits
+        ]
+        lines[-1] += "; SLO failure rates: " + ", ".join(parts)
     if th.get("max_output_tps_drift_pct") is not None:
         lines[-1] += f"; stability throughput drift >= -{th['max_output_tps_drift_pct']:.1f}%"
     if th.get("max_ttft_p95_drift_pct") is not None:
@@ -1116,7 +1259,7 @@ def render_markdown(result: dict[str, Any]) -> str:
             for ch in lv["checks"]:
                 metric = ch["metric"]
                 lines.append(
-                    f"| {label} | {METRIC_LABELS.get(metric, metric)} | "
+                    f"| {label} | {_metric_label(metric)} | "
                     f"{_fmt_value(metric, ch['baseline'])} | {_fmt_value(metric, ch['candidate'])} | "
                     f"{_fmt_delta(metric, ch)} | {_fmt_threshold(metric, ch['threshold'])} | "
                     f"{'PASS' if ch['passed'] else 'FAIL'} |"
@@ -1129,7 +1272,7 @@ def render_markdown(result: dict[str, Any]) -> str:
         lines.extend(["## Failures", ""])
         for f in result["failures"]:
             prefix = f"{fields_label(f)} " if f.get("concurrency") is not None or f.get("request_rate_rps") is not None else ""
-            lines.append(f"- {prefix}{METRIC_LABELS.get(f['metric'], f['metric'])}: {f['detail']}")
+            lines.append(f"- {prefix}{_metric_label(f['metric'])}: {f['detail']}")
         lines.append("")
     else:
         lines.extend(["All checks passed.", ""])
@@ -1166,6 +1309,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="optional max candidate inter-token latency max in ms")
     ap.add_argument("--max-slo-drop-points", type=float, default=None,
                     help="optional max SLO attainment drop in percentage points (requires SLO-enabled runs)")
+    ap.add_argument("--slo-fail-limit", action="append", default=[], metavar="REASON=RATE",
+                    help="repeatable candidate ceiling for SLO failure rate (0-1); REASON is ttft_ms, tpot_ms, itl_p95_ms, tool_failed_calls, tool_retries, tool_stats, request_failed, or tool[TOOL].METRIC (failed_calls, retries, timeout_calls, deadline_calls, max_call_wait_ms); requires bench.py v0.30+ slo_fail_counts")
     ap.add_argument("--max-output-tps-drift-pct", type=float, default=15.0,
                     help="stability: allowed downward throughput drift in %% across a level (default 15)")
     ap.add_argument("--max-ttft-p95-drift-pct", type=float, default=25.0,
@@ -1192,6 +1337,7 @@ def main(argv: list[str] | None = None) -> int:
         base_run = load_run(args.baseline)
         cand_run = load_run(args.candidate)
         parse_tool_limits(args.tool_limit)
+        parse_slo_failure_limits(args.slo_fail_limit)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"gate input error: {exc}", file=sys.stderr)
         return 1
@@ -1214,6 +1360,7 @@ def main(argv: list[str] | None = None) -> int:
         max_itl_p95_ms=args.max_itl_p95_ms,
         max_itl_max_ms=args.max_itl_max_ms,
         max_slo_drop_points=args.max_slo_drop_points,
+        slo_failure_limits=args.slo_fail_limit,
         max_output_tps_drift_pct=args.max_output_tps_drift_pct,
         max_ttft_p95_drift_pct=args.max_ttft_p95_drift_pct,
         max_output_tps_cv_pct=args.max_output_tps_cv_pct,
