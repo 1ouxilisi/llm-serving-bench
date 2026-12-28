@@ -144,6 +144,18 @@ jobs:
           PORT: "18013"
           RESULTS_DIR: results/mock-ci-tool-timeout
 
+      - name: Run tool-retry policy mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          PROMPT_FILE: examples/tool_retry_policy_sample.jsonl
+          MAX_TOOL_ROUNDS: "2"
+          MAX_TOOL_RETRIES: "2"
+          TOOL_RETRY_BACKOFF_MS: "5"
+          NUM_PROMPTS: "4"
+          PORT: "18014"
+          RESULTS_DIR: results/mock-ci-tool-retry-policy
+
       - name: Run transient-failure retry mock smoke test
         run: bash run_all.sh
         env:
@@ -229,3 +241,9 @@ jobs:
             --max-tool-timeout-rate 0.7 --max-tool-failure-rate 0.7 --max-tool-retry-rate 0.5 \
             --max-tool-wait-increase-pct 0 \
             --out results/mock-ci-tool-timeout/gate.md --json-out results/mock-ci-tool-timeout/gate.json
+          python gate.py \
+            --baseline results/mock-ci-tool-retry-policy/mock_tp1_cache_on.json \
+            --candidate results/mock-ci-tool-retry-policy/mock_tp1_cache_on.json \
+            --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 \
+            --max-tool-wait-increase-pct 0 \
+            --out results/mock-ci-tool-retry-policy/gate.md --json-out results/mock-ci-tool-retry-policy/gate.json
