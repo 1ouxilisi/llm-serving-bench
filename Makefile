@@ -1,4 +1,4 @@
-.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-retry mock-truncated mock-soak mock-soak-itl mock-tool-fail mock-tool-slo mock-tool-timeout dry-run gate gate-example gate-tool-fail gate-tool-timeout
+.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-retry mock-truncated mock-soak mock-soak-itl mock-tool-fail mock-tool-slo mock-tool-timeout mock-tool-retry-policy dry-run gate gate-example gate-tool-fail gate-tool-timeout gate-tool-retry-policy
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -36,6 +36,9 @@ mock-tool-slo:
 mock-tool-timeout:
 	MOCK=1 PROMPT_FILE=examples/tool_timeout_policy_sample.jsonl MAX_TOOL_ROUNDS=2 TOOL_TIMEOUT_MS=100 MAX_TOOL_RETRIES=1 TOOL_RETRY_BACKOFF_MS=0 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-timeout PORT=18022 bash run_all.sh
 
+mock-tool-retry-policy:
+	MOCK=1 PROMPT_FILE=examples/tool_retry_policy_sample.jsonl MAX_TOOL_ROUNDS=2 MAX_TOOL_RETRIES=2 TOOL_RETRY_BACKOFF_MS=5 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-retry-policy PORT=18023 bash run_all.sh
+
 mock-retry:
 	MOCK=1 WARMUP=0 TPS=1 CONCURRENCY=1 NUM_PROMPTS=4 MAX_RETRIES=2 RETRY_BACKOFF_MS=1 RETRY_BACKOFF_MAX_MS=10 MOCK_FAIL_COUNT=2 MOCK_FAIL_STATUS=429 RESULTS_DIR=results/mock-retry PORT=18017 bash run_all.sh
 
@@ -62,3 +65,6 @@ gate-tool-fail:
 
 gate-tool-timeout:
 	python3 gate.py --baseline results/mock-tool-timeout/mock_tp1_cache_on.json --candidate results/mock-tool-timeout/mock_tp1_cache_on.json --max-tool-timeout-rate 0.7 --max-tool-failure-rate 0.7 --max-tool-retry-rate 0.5 --max-tool-wait-increase-pct 0 --out results/mock-tool-timeout/gate.md --json-out results/mock-tool-timeout/gate.json
+
+gate-tool-retry-policy:
+	python3 gate.py --baseline results/mock-tool-retry-policy/mock_tp1_cache_on.json --candidate results/mock-tool-retry-policy/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 --max-tool-wait-increase-pct 0 --out results/mock-tool-retry-policy/gate.md --json-out results/mock-tool-retry-policy/gate.json

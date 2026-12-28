@@ -6,7 +6,7 @@
 
 面向 OpenAI 兼容 LLM 推理服务的流式压测工具：用一套命令量化 **TTFT / TPOT / 吞吐 / 错误率**，支持**闭环并发**、**开环到达率**、**持续压测（soak）与时间序列稳定性分桶**，可用 **JSONL 自定义流量回放（单轮/多轮对话、可选 tools 工具调用与多轮工具回路）**，并比较 **TP scaling × prefix caching × 并发/请求率曲线**；支持 **SLO goodput**、**vLLM Prometheus 服务端指标采样（档级汇总 + 逐桶对齐）** 与 **基线回归 + 稳定性 + 服务端门禁**。回答“多卡值不值、缓存省多少、并发拐点在哪、目标 RPS 下能不能达标、真实流量下的延迟如何、长时间跑会不会退化、这次改动有没有退化、服务端 KV cache / 队列 / 前缀缓存命中如何、每个时间桶里服务端 token 速率和队列怎么变、工具调用负载下响应是否正常返回 tool_calls、多轮工具回路能否走通、模拟工具耗时后模型与端到端耗时各占多少、遇到 429/5xx 等瞬态失败时重试能否恢复、失败集中在哪一类、流式响应是否以 [DONE] 和 finish_reason 完整收尾、回归门禁是否把重试率和截断率纳入卡控、流式 token 间隔是否稳定（ITL p50/p95/p99/max）、卡顿超标时 SLO goodput 还能剩下多少、模拟工具失败并重试后最终失败和等待各多少、工具失败率/重试率与工具等待是否回归超标、工具失败调用/重试超预算时 SLO goodput 如何计入、工具按名称配置失败率与超时预算后超时率/等待如何变化”。
 
-当前版本：**v0.22.0**（2026-12-28）。新增**工具超时与按工具故障策略**：JSONL `tool_policies` 可按工具覆盖 `fail_rate` 与 `timeout_ms`，CLI `--tool-timeout-ms` 提供全局单次尝试超时预算；超时只计预算等待并记为 `timeout`，耗尽重试后回填 `{"error":"tool_timeout"}`；档位新增 `tool_timeout_attempts` / `tool_timeout_calls` / `tool_timeout_rate`，`gate.py` 新增 `--max-tool-timeout-rate`（gate schema `1.6`）；bench schema 升至 `2.17`，测试增至 79 项。本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
+当前版本：**v0.23.0**（2026-12-28）。新增**按工具重试与退避策略**：JSONL `tool_policies` 可按工具覆盖 `fail_rate`、`timeout_ms`、`max_retries` 与 `retry_backoff_ms`，例如给查天气重试 2 次、给查订单关闭重试；超时与业务失败共用该工具生效的重试与退避，`max_retries=0` / `retry_backoff_ms=0` 可分别关闭单个工具的重试或退避；`prompt_file` 元数据新增 `tool_policy_rules` / `tool_policy_keys`，报告新增 `Per-tool policies` 说明；bench schema 升至 `2.18`，测试增至 84 项（gate schema 保持 `1.6`）。本地 Windows + WSL 单卡路径已在 RTX 5060 Laptop 8GB 上跑通 **Ollama 与 WSL 原生 vLLM 的独占 GPU 压测**，并补了 `shared` / `varied` 两种 prompt 的 prefix caching 对照。真实 GPU 多卡矩阵仍需在独立 GPU 机器上补跑。
 
 ## 核心结论（RTX 5060 Laptop 8GB，Qwen2.5-0.5B-Instruct）
 
@@ -465,6 +465,32 @@ python gate.py --baseline results/base_timeout.json --candidate results/cand_tim
 - `run_all.sh` 支持 `TOOL_TIMEOUT_MS`；Makefile 新增 `mock-tool-timeout`（PORT 18022）与 `gate-tool-timeout`；示例 `examples/tool_timeout_policy_sample.jsonl`（get_weather 预算 50ms、延迟 80ms；lookup_order 预算 100ms、延迟 30ms）用于 mock 与 CI：4 个请求共 6 次尝试、2 次重试、2 个最终超时调用、`tool_timeout_rate=66.7%`、`avg_tool_wait_ms=65ms`。
 - bench schema 升至 `2.17`，User-Agent 升至 `llm-serving-bench/2.17`；测试增至 79 项（Linux 79 passed）。
 
+## 按工具重试与退避策略（v0.23.0）
+
+v0.22.0 让每个工具可独立设置失败率与超时，但重试次数与退避仍共用全局。v0.23.0 让 `tool_policies` 可按工具覆盖重试预算，用于模拟“查天气允许重试两次、查订单直接失败不重试”这类异构 Agent 工具链：
+
+```jsonl
+{"id": "retry-weather", "prompt": "Weather in Kunming?", "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}], "tool_results": {"get_weather": "{\"ok\":true}"}, "tool_delays": {"get_weather": 10}, "tool_policies": {"get_weather": {"fail_rate": 1.0, "max_retries": 2, "retry_backoff_ms": 25}}}
+```
+
+```bash
+python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
+  --prompt-file examples/tool_retry_policy_sample.jsonl --max-tool-rounds 2 \
+  --max-tool-retries 2 --tool-retry-backoff-ms 5 \
+  --tag tool_retry_policy --out results/tool_retry_policy.json
+python gate.py --baseline results/base_retry.json --candidate results/cand_retry.json \
+  --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 \
+  --max-tool-wait-increase-pct 0 --out results/gate.md --json-out results/gate.json
+```
+
+- JSONL 记录可选 `tool_policies`（必须同时有 `tools`）新增两个可选字段：`max_retries`（>=0 整数）与 `retry_backoff_ms`（>=0 数值），可与 `fail_rate`、`timeout_ms` 任意组合；未知键、负值、布尔、`max_retries` 非整数等在启动时报错并带行号。
+- 生效策略：每个工具按名取 `fail_rate`、`timeout_ms`、`max_retries`、`retry_backoff_ms`，未设置则回退全局 `--tool-fail-rate` / `--tool-timeout-ms` / `--max-tool-retries` / `--tool-retry-backoff-ms`。`max_retries=0` 为单个工具关闭重试（优先于全局 `--max-tool-retries`），`retry_backoff_ms=0` 关闭该工具的重试等待。
+- 重试与退避对业务失败和超时失败同时生效；每次尝试仍重新采样延迟（含抖动），重试退避与尝试延迟都计入该调用的 `wait_ms`，并汇总到请求/档位的 `tool_wait_ms`、`avg_tool_wait_ms`、`tool_attempts`、`tool_retries`、`tool_failed_calls`、`tool_failed_attempts` 与 `tool_timeout_*`。
+- `prompt_file` 元数据新增 `tool_policy_rules`（所有记录的策略规则总数）与 `tool_policy_keys`（`fail_rate`/`timeout_ms`/`max_retries`/`retry_backoff_ms` 各被多少条规则使用）；`analyze.py` notes 追加 `- Per-tool policies (tag): N rule(s) across M record(s) (fail_rate=..., max_retries=..., retry_backoff_ms=...)`（仅列出非零字段），summary 原样保留 `prompt_file` 元数据。
+- 示例 `examples/tool_retry_policy_sample.jsonl`：`get_weather`（延迟 10ms，`fail_rate=1`，`max_retries=2`，`retry_backoff_ms=25`）单请求 3 次尝试、80ms 等待；`lookup_order`（延迟 20ms，`fail_rate=1`，`max_retries=0`）单次尝试、20ms 等待，即使全局 `--max-tool-retries 2`。4 个请求在 mock 下合计 8 次尝试、4 次重试、4 个最终失败调用、`tool_retry_rate=50%`、`tool_failure_rate=100%`、`avg_tool_wait_ms=50ms`。
+- `make mock-tool-retry-policy`（PORT 18023）与 `make gate-tool-retry-policy`；CI 新增 tool-retry-policy 冒烟（PORT 18014）与门禁检查（`--max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 --max-tool-wait-increase-pct 0`）。
+- bench schema 升至 `2.18`，User-Agent 升至 `llm-serving-bench/2.18`（gate schema 保持 `1.6`）；测试增至 84 项（Linux 84 passed）。
+
 ## 生产验收：SLO goodput 与回归门禁（v0.3.0）
 
 ### 1) 带 SLO 的压测与 goodput
@@ -624,7 +650,7 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `RESULTS_DIR` | `results/gpu` 或 `results/mock` | 结果目录 |
 | `PROMPT_MODE` | `shared` | `shared` 或 `varied` |
 | `PROMPT_STYLE` | 真实 `instruct`；mock `words` | `words` 或 `instruct` |
-| `PROMPT_FILE` | 空 | 可选 JSONL 流量回放路径（如 `examples/replay_sample.jsonl`、`examples/tool_replay_sample.jsonl`、`examples/tool_loop_sample.jsonl`、`examples/tool_loop_delay_sample.jsonl`、`examples/tool_timeout_policy_sample.jsonl`）；记录可带 `tools` / `tool_choice` / `tool_results` / `tool_delays` / `tool_policies`；设置后覆盖合成 prompt 构造 |
+| `PROMPT_FILE` | 空 | 可选 JSONL 流量回放路径（如 `examples/replay_sample.jsonl`、`examples/tool_replay_sample.jsonl`、`examples/tool_loop_sample.jsonl`、`examples/tool_loop_delay_sample.jsonl`、`examples/tool_timeout_policy_sample.jsonl`、`examples/tool_retry_policy_sample.jsonl`）；记录可带 `tools` / `tool_choice` / `tool_results` / `tool_delays` / `tool_policies`；设置后覆盖合成 prompt 构造 |
 | `MAX_TOOL_ROUNDS` | `1` | >1 时透传 `--max-tool-rounds`，对返回 `tool_calls` 的请求回填 `tool_results` 并继续下一轮 |
 | `MAX_RETRIES` | `0` | >0 时透传 `--max-retries`，对每个 HTTP 轮次在首个 token 前重试瞬态失败（408/429/5xx 与连接/传输异常） |
 | `STRICT_STREAM` | `0` | `1` 时透传 `--strict-stream`，将缺少 `[DONE]` 或 `finish_reason` 的在途流判为 `truncated` 失败 |
@@ -635,8 +661,8 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 | `TOOL_DELAY_JITTER_MS` | `0` | >0 时透传 `--tool-delay-jitter-ms`，对每个模拟工具延迟施加 ±jitter 均匀抖动（毫秒，裁剪到 0，按 SEED 确定性派生） |
 | `TOOL_EXEC_MODE` | `parallel` | `parallel`（同轮多 tool call 取最大等待）或 `sequential`（取等待之和） |
 | `TOOL_FAIL_RATE` | `0` | 每次工具尝试的失败概率（0–1）；0 不注入失败 |
-| `MAX_TOOL_RETRIES` | `0` | 每个失败工具调用的最大重试次数；耗尽后回填 `{"error":"tool_failed"}` |
-| `TOOL_RETRY_BACKOFF_MS` | `50` | 工具重试之间的固定等待毫秒数（0 关闭退避等待） |
+| `MAX_TOOL_RETRIES` | `0` | 全局每个失败工具调用的最大重试次数（单工具可用 `tool_policies.max_retries` 覆盖，0 关闭该工具重试）；耗尽后回填 `{"error":"tool_failed"}` |
+| `TOOL_RETRY_BACKOFF_MS` | `50` | 全局工具重试之间的固定等待毫秒数（0 关闭退避等待；单工具可用 `tool_policies.retry_backoff_ms` 覆盖） |
 | `TOOL_TIMEOUT_MS` | `0` | >0 时透传 `--tool-timeout-ms`，作为每次工具尝试的全局超时预算（毫秒）；单工具可用 JSONL `tool_policies.timeout_ms` 覆盖 |
 | `SEED` | `1234` | 透传 `--seed`，同时控制合成 prompt 与每请求工具延迟抖动的确定性 RNG |
 | `SOAK_SECONDS` | `0` | closed 模式下 > 0 时启用持续压测（替代 `NUM_PROMPTS`） |
@@ -666,11 +692,11 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 |---|---|
 | `LICENSE` | MIT 许可证 |
 | `CHANGELOG.md` | 版本变更与实测摘要 |
-| `Makefile` | 快捷命令：`make test` / `make mock` / `make mock-open` / `make mock-replay` / `make mock-tools` / `make mock-tool-loop` / `make mock-tool-delay` / `make mock-tool-jitter` / `make mock-tool-fail` / `make mock-tool-slo` / `make mock-tool-timeout` / `make mock-retry` / `make mock-truncated` / `make mock-soak` / `make gate BASELINE=... CANDIDATE=...` / `make gate-example` / `make gate-tool-fail` / `make gate-tool-timeout` / `make dry-run` |
-| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + closed/open/replay/tool-calling/tool-loop/tool-delay/tool-delay-jitter/tool-fail/tool-slo/tool-timeout/retry/truncated/soak（含服务端 metrics 与逐桶对齐）mock 矩阵 + 门禁冒烟（稳定性/服务端阈值用确定性夹具，live soak 与工具失败/超时产物做兼容性冒烟） |
+| `Makefile` | 快捷命令：`make test` / `make mock` / `make mock-open` / `make mock-replay` / `make mock-tools` / `make mock-tool-loop` / `make mock-tool-delay` / `make mock-tool-jitter` / `make mock-tool-fail` / `make mock-tool-slo` / `make mock-tool-timeout` / `make mock-tool-retry-policy` / `make mock-retry` / `make mock-truncated` / `make mock-soak` / `make gate BASELINE=... CANDIDATE=...` / `make gate-example` / `make gate-tool-fail` / `make gate-tool-timeout` / `make gate-tool-retry-policy` / `make dry-run` |
+| `.github/workflows/ci.yml` | GitHub Actions：Python 3.10/3.12 跑 pytest + closed/open/replay/tool-calling/tool-loop/tool-delay/tool-delay-jitter/tool-fail/tool-slo/tool-timeout/tool-retry-policy/retry/truncated/soak（含服务端 metrics 与逐桶对齐）mock 矩阵 + 门禁冒烟（稳定性/服务端阈值用确定性夹具，live soak 与工具失败/超时产物做兼容性冒烟） |
 | `serve.sh` | Docker 起 vLLM；支持 TP / cache / GPUs / 启动参数 / `--dry-run`，等待 `/health` 并打印日志诊断 |
-| `bench.py` | 异步流式压测；closed 并发与持续压测、open 到达率（constant/Poisson）、JSONL 单轮/多轮/tool-calling（`tools` + `tool_choice`，解析流式 `tool_calls`）与多轮工具回路（`--max-tool-rounds` + `tool_results` 回填 `role=tool` + `tool_delays`/`--tool-delay-ms` 模拟工具耗时与模型/工具耗时拆分，`--tool-delay-jitter-ms` 确定性抖动，`--tool-exec-mode parallel|sequential`，`--tool-fail-rate`/`--max-tool-retries`/`--tool-retry-backoff-ms` 工具失败、重试与错误回填，`--tool-timeout-ms` 与记录级 `tool_policies`（`fail_rate`/`timeout_ms`）工具超时模拟与按工具策略）流量回放、时间序列分桶与稳定性统计、可选 Prometheus 服务端指标采样（档级汇总 + `server_series` 逐桶对齐）、TTFT/TPOT、吞吐、错误率、可选重试与失败分类（`--max-retries`/指数退避、`error_kinds`/`retry_rate`）、流完整性与严格截断检测（`--strict-stream`、`truncated_requests`/`truncated_rate`）、流式 ITL 采样（请求 `itl_p95_ms`，档位 `itl_p50/p95/p99/max_ms`、`avg_itl_ms`）、可选 TTFT/TPOT/ITL p95 与工具失败调用/重试预算 SLO、goodput、工具超时/失败/重试注入与错误回填（`tool_timeout_attempts`/`tool_timeout_calls`/`tool_timeout_rate`）、原子写 JSON（schema 2.17） |
-| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线、开环请求率表、数据集回放标注（含 tools 数量）、`tool calls @peak` / `rounds @peak` / `tool wait @peak` / `tool faults @peak`（含 timeout 数）/ `retries @peak` / `truncated @peak` / `ITL p95 @peak` 列、失败分类/重试策略/截断流/工具超时说明、SLO 表含 `ITL p95 <= X ms`、`tool failed calls <= N`、`tool retries <= N` 限制、时间序列 soak 稳定性表、服务端 Prometheus 档级指标表与逐桶时间序列表、按 tag 去重保留最新 |
+| `bench.py` | 异步流式压测；closed 并发与持续压测、open 到达率（constant/Poisson）、JSONL 单轮/多轮/tool-calling（`tools` + `tool_choice`，解析流式 `tool_calls`）与多轮工具回路（`--max-tool-rounds` + `tool_results` 回填 `role=tool` + `tool_delays`/`--tool-delay-ms` 模拟工具耗时与模型/工具耗时拆分，`--tool-delay-jitter-ms` 确定性抖动，`--tool-exec-mode parallel|sequential`，`--tool-fail-rate`/`--max-tool-retries`/`--tool-retry-backoff-ms` 工具失败、重试与错误回填，`--tool-timeout-ms` 与记录级 `tool_policies`（`fail_rate`/`timeout_ms`/`max_retries`/`retry_backoff_ms`）工具超时模拟与按工具故障/重试/退避策略）流量回放、时间序列分桶与稳定性统计、可选 Prometheus 服务端指标采样（档级汇总 + `server_series` 逐桶对齐）、TTFT/TPOT、吞吐、错误率、可选重试与失败分类（`--max-retries`/指数退避、`error_kinds`/`retry_rate`）、流完整性与严格截断检测（`--strict-stream`、`truncated_requests`/`truncated_rate`）、流式 ITL 采样（请求 `itl_p95_ms`，档位 `itl_p50/p95/p99/max_ms`、`avg_itl_ms`）、可选 TTFT/TPOT/ITL p95 与工具失败调用/重试预算 SLO、goodput、工具超时/失败/重试注入与错误回填（`tool_timeout_attempts`/`tool_timeout_calls`/`tool_timeout_rate`）、原子写 JSON（schema 2.18） |
+| `analyze.py` | 递归读取结果 JSON，生成 Markdown 报告与 summary JSON；含闭环并发曲线、开环请求率表、数据集回放标注（含 tools 数量）、`tool calls @peak` / `rounds @peak` / `tool wait @peak` / `tool faults @peak`（含 timeout 数）/ `retries @peak` / `truncated @peak` / `ITL p95 @peak` 列、失败分类/重试策略/截断流/工具超时与按工具策略说明、SLO 表含 `ITL p95 <= X ms`、`tool failed calls <= N`、`tool retries <= N` 限制、时间序列 soak 稳定性表、服务端 Prometheus 档级指标表与逐桶时间序列表、按 tag 去重保留最新 |
 | `gate.py` | 基线 vs 候选回归门禁：按并发档或请求率档比较吞吐跌幅、TTFT/TPOT p95 涨幅、错误率、可选重试率/截断率上限、工具失败率/重试率/超时率上限与工具平均等待涨幅、SLO 达成率阈值；候选带 soak stability 时追加吞吐漂移、TTFT p95 漂移、吞吐 CV、桶错误率与最低桶 SLO 检查；可选服务端阈值（前缀缓存命中率下限、峰值 KV cache 上限、抢占计数上限），输出 Markdown/JSON 并以退出码判定 |
 | `run_all.sh` | 真实 GPU 矩阵或 `MOCK=1` 干跑；`LOAD_MODE=closed|open` 切换负载模型，自动清理容器/子进程并生成报告；可选自动回归门禁 |
 | `tools/mock_server.py` | 兼容 OpenAI 的 mock 流式服务（`/health`、`/v1/models`、`/v1/chat/completions`，以及 vLLM 风格 `/metrics`）；请求带非空 `tools` 且 `tool_choice != "none"` 时改为流式返回 `delta.tool_calls`（`finish_reason="tool_calls"`）；消息里已有 `role="tool"` 时改为返回普通文本，模拟工具回路收尾；支持 `MOCK_FAIL_COUNT`/`MOCK_FAIL_STATUS` 注入瞬态 HTTP 失败、`MOCK_TRUNCATE_COUNT` 注入截断流 |
@@ -689,10 +715,11 @@ python3 analyze.py results/gpu --out results/gpu/report.md --json-out results/gp
 ## 验证
 
 ```bash
-python3 -m pytest -q tests    # Linux/WSL: 79 passed（Windows 上 3 项 bash 测试会 skip，未实测）
+python3 -m pytest -q tests    # Linux/WSL: 84 passed（Windows 上 3 项 bash 测试会 skip，未实测）
 make gate-example             # 确定性 soak 门禁夹具：PASS（exit 0）
 make mock-tool-fail && make gate-tool-fail  # 工具失败/重试门禁：PASS（exit 0），含 avg tool wait 0% 检查
 make mock-tool-timeout && make gate-tool-timeout  # 工具超时策略 mock + 门禁：PASS（exit 0），timeout rate 66.67% <= 70%
+make mock-tool-retry-policy && make gate-tool-retry-policy  # 按工具重试/退避 mock + 门禁：PASS（exit 0），8 次尝试 / 4 次重试 / 平均等待 50ms
 MOCK=1 bash run_all.sh        # closed mock 4 个点，0 失败
 make mock-open                # open-loop mock 4 个点，0 失败，生成 results/mock-open/report.md
 make mock-replay              # JSONL 流量回放 mock 4 个点，0 失败，生成 results/mock-replay/report.md
@@ -717,7 +744,7 @@ python3 -m pip install -r requirements.txt && make test mock   # 也可以用 Ma
 - 默认 `prompt_style=words` 的旧结果里，Qwen2.5-0.5B-Instruct 平均只输出约 13 个 token（Ollama 约 31 个）；`instruct` 模式下 vLLM 输出满 64 token，但 Ollama 仍平均约 23 token。跨引擎请用 `tok/s/stream @peak`（聚合吞吐 ÷ 并发）以及 TTFT/TPOT，不能直接比较聚合 `output tok/s`；同一引擎内的并发趋势仍可比较。
 - ITL（`itl_*`）基于客户端 SSE chunk 到达时间，包含事件循环调度与网络抖动；一个 chunk 若包含多个 token 仍按一个到达时刻近似，多轮工具回路的轮间工具等待不计入间隔；v0.14 之前的旧结果没有 `itl_sample_count`，报告不显示 ITL 列。`--slo-itl-p95-ms` 使用单请求 ITL 列表的 p95（最近秩），样本太少（如仅 1 个输出 token）时没有间隔可算，启用该 SLO 会将该请求判为未达标。
 - `bench.py` 覆盖 OpenAI 兼容的 `/v1/chat/completions` 流式接口，支持单轮与多轮 `messages` 回放、记录级 `tools` / `tool_choice`（解析流式 `delta.tool_calls`）及 `--max-tool-rounds` 多轮工具回路（记录级 `tool_results`），不含 embeddings / rerank；消息仅支持字符串 content，不解析多模态 content 数组，也不解析旧版 `function_call` 字段。
-- 多轮工具回路只回填 `tool_results` 里的固定字符串（缺省 `{"ok":true}`），不真正执行工具；工具耗时是按 `tool_delays` / `--tool-delay-ms` 加上可选 `--tool-delay-jitter-ms`（均匀 `±jitter`，按 `--seed` 与请求序号确定性派生）做的 sleep 模拟，`--tool-exec-mode` 决定同轮多调用并行取最大或串行求和，v0.19.0 可按概率注入工具失败、固定退避重试并在耗尽后回填错误结果 `{"error":"tool_failed"}`，v0.22.0 增加 `--tool-timeout-ms` 与记录级 `tool_policies`（按工具覆盖 `fail_rate` 与 `timeout_ms`，采样延迟超过预算判 `timeout` 且只计预算等待，耗尽后回填 `{"error":"tool_timeout"}`），但仍不执行真实工具、超时是延迟模拟而非真实取消请求、不区分其他业务错误码或工具级重试上限/退避（统一共用全局重试与退避），也不模拟工具调用取消/幂等；工具延迟仍为确定值或均匀抖动，不是重尾分布（HTTP 层瞬态重试见 v0.13.0）；`--max-tool-rounds` 达到上限时不等待工具；`--max-tool-rounds` 为总 HTTP 轮数上限（含首轮），实际轮数少于上限时说明服务端提前返回了非工具响应。`tool_call_rate` 分母为全部请求（含失败请求），`avg_tool_calls` 分母为成功请求，多轮/并行时 `avg_tool_calls` 可大于 1；`avg_rounds` 分母为成功请求，旧结果缺 `rounds` 时按 1 计。`tool_attempts` 只统计真正执行的回填工具调用（达到 `--max-tool-rounds` 上限的最后一轮不会执行工具）；`tool_retry_rate` 与 `tool_failure_rate` 的分母是 `tool_attempts`，`tool_failed_calls` 是重试耗尽后的调用数。多轮时 TTFT 取第一轮首个 token、TPOT 为端到端均摊（含轮间往返），单轮超时 `--timeout` 按每轮请求计。服务端不返回 `usage` 时 token 数按 content 片段 + tool_call 片段近似。内置 `tools/mock_server.py` 每轮只返回 1 个 tool call，并行/串行多调用差异由单元测试覆盖，真实多 tool_calls 需接实际推理服务。
+- 多轮工具回路只回填 `tool_results` 里的固定字符串（缺省 `{"ok":true}`），不真正执行工具；工具耗时是按 `tool_delays` / `--tool-delay-ms` 加上可选 `--tool-delay-jitter-ms`（均匀 `±jitter`，按 `--seed` 与请求序号确定性派生）做的 sleep 模拟，`--tool-exec-mode` 决定同轮多调用并行取最大或串行求和，v0.19.0 可按概率注入工具失败、固定退避重试并在耗尽后回填错误结果 `{"error":"tool_failed"}`，v0.22.0 增加 `--tool-timeout-ms` 与记录级 `tool_policies`（按工具覆盖 `fail_rate` 与 `timeout_ms`，采样延迟超过预算判 `timeout` 且只计预算等待，耗尽后回填 `{"error":"tool_timeout"}`），v0.23.0 让 `tool_policies` 进一步按工具覆盖 `max_retries` 与 `retry_backoff_ms`（0 可关闭该工具重试或退避，未设置回退全局 CLI），但仍不执行真实工具、超时是延迟模拟而非真实取消请求、不区分其他业务错误码，也不模拟工具调用取消/幂等；工具延迟仍为确定值或均匀抖动，不是重尾分布（HTTP 层瞬态重试见 v0.13.0）；`--max-tool-rounds` 达到上限时不等待工具；`--max-tool-rounds` 为总 HTTP 轮数上限（含首轮），实际轮数少于上限时说明服务端提前返回了非工具响应。`tool_call_rate` 分母为全部请求（含失败请求），`avg_tool_calls` 分母为成功请求，多轮/并行时 `avg_tool_calls` 可大于 1；`avg_rounds` 分母为成功请求，旧结果缺 `rounds` 时按 1 计。`tool_attempts` 只统计真正执行的回填工具调用（达到 `--max-tool-rounds` 上限的最后一轮不会执行工具）；`tool_retry_rate` 与 `tool_failure_rate` 的分母是 `tool_attempts`，`tool_failed_calls` 是重试耗尽后的调用数。多轮时 TTFT 取第一轮首个 token、TPOT 为端到端均摊（含轮间往返），单轮超时 `--timeout` 按每轮请求计。服务端不返回 `usage` 时 token 数按 content 片段 + tool_call 片段近似。内置 `tools/mock_server.py` 每轮只返回 1 个 tool call，并行/串行多调用差异由单元测试覆盖，真实多 tool_calls 需接实际推理服务。
 - `--prompt-file` 目前按记录顺序循环回放，不按线上到达时间戳重放，也不解析真实对话中的多模态 content 数组；每个档位（并发或请求率）都会从第 0 条记录重新开始。
 - prefix caching 比较使用 `shared` prompt 验证收益；`varied` 对照用于证明无共享前缀时收益消失；真实缓存命中还取决于服务端缓存策略和请求顺序。
 - `gate.py` 只接受 `bench.py` 原始 JSON（不是 `summary.json`）；闭环按并发档、开环按目标请求率档位比较共有档位；启用 `--max-retry-rate`/`--max-truncated-rate` 时，旧版结果缺少 `retry_rate`/`truncated_rate` 会直接判失败；启用 `--max-itl-p95-ms`/`--max-itl-max-ms` 时，候选缺少 `itl_p95_ms`/`itl_max_ms`（旧结果或单 token 负载）也会直接判失败；启用 `--max-tool-failure-rate`/`--max-tool-retry-rate`/`--max-tool-timeout-rate` 时，候选缺少对应比率或 `tool_attempts` 为 0 会直接判失败；启用 `--max-tool-wait-increase-pct` 时任一侧缺 `avg_tool_wait_ms` 判失败，基线 0 ms 而候选 >0 ms 也判失败。做门禁时基线/候选必须保持相同模型、负载模式、prompt 参数与档位配置，否则差异不可归因。

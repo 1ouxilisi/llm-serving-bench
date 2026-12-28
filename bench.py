@@ -60,7 +60,8 @@ Notes:
     --tool-timeout-ms sets a global per-attempt delay budget that fails as a
     timeout (kind=timeout, waits only the budget) and feeds
     DEFAULT_TOOL_TIMEOUT_ERROR after retries; JSONL "tool_policies" maps a tool
-    name to {"fail_rate", "timeout_ms"} to override either per tool.
+    name to {"fail_rate", "timeout_ms", "max_retries", "retry_backoff_ms"} to
+    override failure, timeout, retry count or retry backoff per tool.
 """
 from __future__ import annotations
 
@@ -81,9 +82,9 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.17"
+SCHEMA_VERSION = "2.18"
 TOOL_EXEC_MODES = ("parallel", "sequential")
-TOOL_POLICY_KEYS = ("fail_rate", "timeout_ms")
+TOOL_POLICY_KEYS = ("fail_rate", "timeout_ms", "max_retries", "retry_backoff_ms")
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_TOOL_RESULT = '{"ok":true}'
 DEFAULT_TOOL_ERROR = '{"error":"tool_failed"}'
@@ -156,9 +157,10 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
     Optional "tool_delays" (object mapping tool name -> non-negative ms; requires
     "tools") simulates tool execution latency between tool-loop rounds.
     Optional "tool_policies" (object mapping tool name -> {"fail_rate": 0..1,
-    "timeout_ms": >=0}; requires "tools") overrides failure probability and/or
-    sets a per-attempt timeout budget for that tool; timeout_ms=0 disables the
-    global timeout for that tool.
+    "timeout_ms": >=0, "max_retries": >=0 int, "retry_backoff_ms": >=0};
+    requires "tools") overrides failure probability, per-attempt timeout budget,
+    retry count and/or retry backoff for that tool. timeout_ms=0 disables the
+    global timeout and max_retries=0 disables retries for that tool.
     Optional "id" is kept for tracing only.
 
     Returns (records, metadata). Raises ValueError with line number on bad input.
@@ -265,7 +267,7 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
                 raise ValueError(
                     f"{p.name}:{line_no}: 'tool_policies' must be an object mapping tool name to policy"
                 )
-            policies: dict[str, dict[str, float]] = {}
+            policies: dict[str, dict[str, Any]] = {}
             for tool_name, raw_policy in raw_policies.items():
                 if not isinstance(tool_name, str) or not tool_name.strip():
                     raise ValueError(f"{p.name}:{line_no}: 'tool_policies' keys must be non-empty strings")
@@ -277,7 +279,7 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
                         f"{p.name}:{line_no}: 'tool_policies[{tool_name!r}]' has unknown key(s) "
                         f"{', '.join(unknown)}; allowed: {', '.join(TOOL_POLICY_KEYS)}"
                     )
-                policy: dict[str, float] = {}
+                policy: dict[str, Any] = {}
                 if "fail_rate" in raw_policy:
                     fr = raw_policy["fail_rate"]
                     if isinstance(fr, bool) or not isinstance(fr, (int, float)) or not 0.0 <= float(fr) <= 1.0:
@@ -292,6 +294,20 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
                             f"{p.name}:{line_no}: 'tool_policies[{tool_name!r}].timeout_ms' must be a non-negative number"
                         )
                     policy["timeout_ms"] = float(tm)
+                if "max_retries" in raw_policy:
+                    mr = raw_policy["max_retries"]
+                    if isinstance(mr, bool) or not isinstance(mr, int) or mr < 0:
+                        raise ValueError(
+                            f"{p.name}:{line_no}: 'tool_policies[{tool_name!r}].max_retries' must be a non-negative integer"
+                        )
+                    policy["max_retries"] = int(mr)
+                if "retry_backoff_ms" in raw_policy:
+                    rb = raw_policy["retry_backoff_ms"]
+                    if isinstance(rb, bool) or not isinstance(rb, (int, float)) or rb < 0:
+                        raise ValueError(
+                            f"{p.name}:{line_no}: 'tool_policies[{tool_name!r}].retry_backoff_ms' must be a non-negative number"
+                        )
+                    policy["retry_backoff_ms"] = float(rb)
                 policies[tool_name] = policy
             rec["tool_policies"] = policies
         if isinstance(obj.get("id"), (str, int)):
@@ -312,6 +328,16 @@ def load_prompt_file(path: str | Path) -> tuple[list[dict[str, Any]], dict[str, 
         "tool_result_records": sum(1 for r in records if "tool_results" in r),
         "tool_delay_records": sum(1 for r in records if "tool_delays" in r),
         "tool_policy_records": sum(1 for r in records if "tool_policies" in r),
+        "tool_policy_rules": sum(len(r.get("tool_policies") or {}) for r in records),
+        "tool_policy_keys": {
+            key: sum(
+                1
+                for r in records
+                for policy in (r.get("tool_policies") or {}).values()
+                if key in policy
+            )
+            for key in TOOL_POLICY_KEYS
+        },
     }
     return records, meta
 
@@ -639,13 +665,13 @@ def _simulate_tool_round(
 
     Each call's configured delay is sampled on every attempt (with optional
     uniform ``+/- jitter_ms``). Per-tool ``tool_policies`` may override
-    ``fail_rate`` and ``timeout_ms`` for a named tool; otherwise the global
-    ``fail_rate`` and ``timeout_ms`` apply. A positive timeout budget makes an
-    attempt fail with kind ``timeout`` when its sampled delay exceeds the
-    budget, charging only the timeout budget as wait (the real call would be
-    abandoned at the deadline). Non-timeout failures are random with the
-    effective failure probability, using ``failure_rng``. Failed calls are
-    retried up to ``max_retries`` times with ``retry_backoff_ms`` between
+    ``fail_rate``, ``timeout_ms``, ``max_retries`` and ``retry_backoff_ms``
+    for a named tool; otherwise the global values apply. A positive timeout
+    budget makes an attempt fail with kind ``timeout`` when its sampled delay
+    exceeds the budget, charging only the timeout budget as wait (the real call
+    would be abandoned at the deadline). Non-timeout failures are random with
+    the effective failure probability, using ``failure_rng``. Failed calls are
+    retried up to the effective retry cap with the effective backoff between
     attempts. The wait includes all attempt delays/timeout budgets and retry
     backoffs; ``parallel`` takes the max over calls and ``sequential`` sums them.
     """
@@ -684,6 +710,16 @@ def _simulate_tool_round(
             tool_timeout = max(0.0, float(raw_tm))
         else:
             tool_timeout = global_timeout
+        raw_mr = policy.get("max_retries")
+        if isinstance(raw_mr, int) and not isinstance(raw_mr, bool) and raw_mr >= 0:
+            call_retry_cap = int(raw_mr)
+        else:
+            call_retry_cap = retry_cap
+        raw_rb = policy.get("retry_backoff_ms")
+        if isinstance(raw_rb, (int, float)) and not isinstance(raw_rb, bool):
+            call_backoff = max(0.0, float(raw_rb))
+        else:
+            call_backoff = backoff
         timeout_limit = tool_timeout if tool_timeout > 0 else None
         if call_fail_prob > 0 and failure_rng is None:
             failure_rng = random.Random(0)
@@ -714,8 +750,8 @@ def _simulate_tool_round(
                     failed_attempts += 1
                     last_kind = "failed"
             if failed:
-                if attempts <= retry_cap:
-                    call_wait += backoff
+                if attempts <= call_retry_cap:
+                    call_wait += call_backoff
                     continue
             break
         outcomes[idx] = {
@@ -726,6 +762,8 @@ def _simulate_tool_round(
             "retries": attempts - 1,
             "failed_attempts": failed_attempts,
             "timeout_attempts": timeout_attempts,
+            "max_retries": call_retry_cap,
+            "retry_backoff_ms": call_backoff,
             "wait_ms": call_wait,
         }
         call_waits.append(call_wait)
@@ -835,15 +873,15 @@ async def one_request(
     feeds ``DEFAULT_TOOL_ERROR`` back as the tool result. ``tool_timeout_ms``
     sets a global per-attempt timeout budget: a sampled delay above the budget
     fails with kind ``timeout`` after waiting only the budget; per-tool
-    ``tool_policies`` may override ``fail_rate`` and/or ``timeout_ms`` (0
-    disables timeout for that tool), and exhausted timeouts feed
-    ``DEFAULT_TOOL_TIMEOUT_ERROR``.
+    ``tool_policies`` may override ``fail_rate``, ``timeout_ms`` (0 disables
+    timeout), ``max_retries`` (0 disables retries) and/or ``retry_backoff_ms``
+    for that tool; exhausted timeouts feed ``DEFAULT_TOOL_TIMEOUT_ERROR``.
     """
     url = chat_completions_url(base_url)
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.17"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.18"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 

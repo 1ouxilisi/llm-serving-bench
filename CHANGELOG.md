@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.23.0 — 2026-12-28
+
+- `bench.py` `tool_policies` 新增按工具重试策略：每条工具规则可选 `max_retries`（>=0 整数）与 `retry_backoff_ms`（>=0 数值），可与已有 `fail_rate`、`timeout_ms` 组合；未知键、负值、布尔、非整数等非法输入在加载 JSONL 时带行号报错。`max_retries=0` 为单个工具关闭重试（覆盖全局 `--max-tool-retries`），`retry_backoff_ms=0` 关闭该工具退避；未设置字段回退全局 CLI。
+- `_simulate_tool_round` 每个调用按工具名解析生效重试次数与退避；业务失败和超时失败共用该调用的生效策略，outcome 新增 `max_retries` / `retry_backoff_ms`；等待、尝试数、重试数、失败调用/尝试与超时统计口径不变。
+- `prompt_file` 元数据新增 `tool_policy_rules`（策略规则总数）与 `tool_policy_keys`（各字段命中规则数）；`analyze.py` notes 追加 `Per-tool policies (tag): N rule(s) across M record(s) (...)`，summary 保留 prompt_file 元数据；bench schema 升至 `2.18`，User-Agent 升至 `llm-serving-bench/2.18`（gate schema 保持 `1.6`）。
+- 新增示例 `examples/tool_retry_policy_sample.jsonl`（`get_weather` fail_rate=1、max_retries=2、backoff=25ms、延迟 10ms；`lookup_order` fail_rate=1、max_retries=0、延迟 20ms）；Makefile 新增 `mock-tool-retry-policy`（PORT 18023）与 `gate-tool-retry-policy`；CI 新增 tool-retry-policy 冒烟（PORT 18014）及门禁检查。mock 下 4 请求合计 8 次尝试、4 次重试、4 个失败调用、`tool_retry_rate=50%`、`tool_failure_rate=100%`、`avg_tool_wait_ms=50ms`。
+- 测试增至 84 项（Linux 84 passed）：新增 `tool_policies` 重试字段加载与非法值校验、按工具 max_retries/退避（含超时与并行/串行）模拟、`one_request` 策略透传、报告 `Per-tool policies` 说明，以及 mock 端到端重试策略（含 gate 检查）；全部 schema 断言更新至 2.18；README 新增 v0.23.0 章节并更新参数、环境变量、文件表与已知限制。
+
 ## v0.22.0 — 2026-12-28
 
 - `bench.py` 新增工具超时与按工具故障策略：JSONL 记录可选 `tool_policies`（工具名 → `{"fail_rate": 0–1, "timeout_ms": >=0}`，需先有 `tools`；未知键、越界值、非法类型带行号报错），按工具覆盖全局失败率与超时预算，`timeout_ms=0` 关闭该工具超时；新增 CLI `--tool-timeout-ms`（默认 0 关闭）作为全局每次工具尝试超时预算。采样延迟超过预算即判 `timeout` 失败且只计预算等待，重试耗尽后回填 `{"error":"tool_timeout"}`；每工具 `fail_rate` 可独立于全局 `--tool-fail-rate` 生效，超时与业务失败共用 `--max-tool-retries` 与退避。

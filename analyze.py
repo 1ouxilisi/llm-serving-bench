@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+POLICY_KEY_ORDER = ("fail_rate", "timeout_ms", "max_retries", "retry_backoff_ms")
+
 TAG_RE = re.compile(r"^(?P<mock>mock_)?tp(?P<tp>\d+)_cache_(?P<cache>on|off)$")
 
 
@@ -375,6 +377,24 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             if isinstance(tool_timeout_ms, (int, float)) and tool_timeout_ms > 0:
                 policy_note += f", timeout_ms={tool_timeout_ms:g}"
             notes.append(policy_note)
+        prompt_file = r.get("prompt_file")
+        if isinstance(prompt_file, dict):
+            policy_rules = int(prompt_file.get("tool_policy_rules", 0) or 0)
+            if policy_rules > 0:
+                policy_keys = prompt_file.get("tool_policy_keys")
+                detail = ""
+                if isinstance(policy_keys, dict):
+                    parts = [
+                        f"{key}={int(policy_keys.get(key, 0) or 0)}"
+                        for key in POLICY_KEY_ORDER
+                        if int(policy_keys.get(key, 0) or 0) > 0
+                    ]
+                    if parts:
+                        detail = f" ({', '.join(parts)})"
+                notes.append(
+                    f"- Per-tool policies ({tag}): {policy_rules} rule(s) across "
+                    f"{int(prompt_file.get('tool_policy_records', 0) or 0)} record(s){detail}"
+                )
     if notes:
         lines.extend(notes)
         lines.append("")
