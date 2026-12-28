@@ -10,7 +10,7 @@
 #   HOST=127.0.0.1  PORT=8000  RESULTS_DIR=results/...  PROMPT_MODE=shared|varied
 #   PROMPT_STYLE=words|instruct  (real vLLM defaults to instruct; mock defaults to words)
 #   WARMUP=2  COOLDOWN=0  TAG_PREFIX=""  CONTINUE_ON_ERROR=0
-#   SLO_TTFT_MS=0  SLO_TPOT_MS=0  (0 disables SLO/goodput columns)
+#   SLO_TTFT_MS=0  SLO_TPOT_MS=0  SLO_ITL_P95_MS=0  (0 disables SLO/goodput columns)
 #   PROMPT_FILE=examples/replay_sample.jsonl  (optional JSONL workload replay; records may carry tools/tool_choice/tool_results; overrides synthetic prompts)
 #   MAX_TOOL_ROUNDS=1  (>1 feeds canned tool_results back after tool_calls and continues up to N rounds per prompt)
 #   TOOL_DELAY_MS=0  (simulated tool execution delay in ms between tool-loop rounds; record tool_delays overrides)
@@ -50,6 +50,7 @@ MOCK_TRUNCATE_COUNT="${MOCK_TRUNCATE_COUNT:-0}"
 STRICT_STREAM="${STRICT_STREAM:-0}"
 SLO_TTFT_MS="${SLO_TTFT_MS:-0}"
 SLO_TPOT_MS="${SLO_TPOT_MS:-0}"
+SLO_ITL_P95_MS="${SLO_ITL_P95_MS:-0}"
 LOAD_MODE="${LOAD_MODE:-closed}"
 REQUEST_RATES="${REQUEST_RATES:-2,4,8}"
 DURATION="${DURATION:-5}"
@@ -174,7 +175,7 @@ for tp in $TPS; do
       --base-url "http://${HOST}:${PORT}" --model "$MODEL"
       --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS"
       --warmup "$WARMUP" --cooldown "$COOLDOWN" --prompt-mode "$PROMPT_MODE"
-      --prompt-style "$PROMPT_STYLE" --slo-ttft-ms "$SLO_TTFT_MS" --slo-tpot-ms "$SLO_TPOT_MS"
+      --prompt-style "$PROMPT_STYLE" --slo-ttft-ms "$SLO_TTFT_MS" --slo-tpot-ms "$SLO_TPOT_MS" --slo-itl-p95-ms "$SLO_ITL_P95_MS"
       --seed "$SEED" --tag "$tag" --out "$out"
     )
     if [[ -n "$PROMPT_FILE" ]]; then

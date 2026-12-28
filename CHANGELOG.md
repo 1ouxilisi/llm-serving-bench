@@ -1,10 +1,18 @@
+# Changelog
+
+## v0.18.0 — 2026-12-28
+
+- `bench.py` 新增 `--slo-itl-p95-ms`：成功请求新增 `itl_p95_ms`（跨轮 ITL 列表的最近秩 p95）；`summarize_level` 与 `summarize_timeseries` 通过共用 `_meets_slo` 同时检查 TTFT、TPOT 与单请求 ITL p95，任一已启用指标超限即不算达标。启用该 SLO 时，没有 ITL 样本（如只有 1 个输出 token）的成功请求判未达标；未启用时行为不变。档位与顶层新增 `slo_itl_p95_ms`，`slo_attainment`/`goodput_rps`、时间桶 `slo_attainment`、soak `stability.slo_attainment_min` 同步生效；schema 升至 `2.14`，User-Agent 升至 `llm-serving-bench/2.14`（gate schema 保持 `1.4`）。
+- `analyze.py`：summary 保留 `slo_itl_p95_ms`，第 5 节 `SLO limits` 追加 `ITL p95 <= X ms`。
+- `run_all.sh` 新增 `SLO_ITL_P95_MS` 透传；Makefile 新增 `mock-soak-itl`；CI soak 冒烟启用 `SLO_ITL_P95_MS=100000`。
+- 测试增至 66 项（Linux 66 passed）：新增 ITL p95 SLO 达标/超限/无样本失败、`itl_ms` 回退、时间桶与稳定性最小达标率、报告 SLO limits 及 mock 端到端；全部 schema 断言更新至 2.14。
+- README 更新顶部版本（补齐 v0.17 遗漏的版本号）、ITL SLO 章节、环境变量/参数/文件表与已知限制。
+
 ## v0.17.0 — 2026-12-27
 
 - `gate.py` 新增可选 ITL 绝对阈值 `--max-itl-p95-ms` 与 `--max-itl-max-ms`：按共有档位检查候选 `itl_p95_ms` / `itl_max_ms` 是否超过上限；未启用时行为不变；启用时旧候选缺少对应字段或为 null（旧结果或每个成功请求只有 1 个输出 token）直接判失败，detail 提示需要 bench.py v0.16+。阈值、检查行（`ITL p95 ms` / `ITL max ms`，阈值格式 `<= X.XX ms`）、Markdown 报告与 JSON `thresholds`/`failures` 同步输出；gate JSON schema 升至 `1.4`（bench schema 仍为 `2.13`）。
 - `tests/test_bench.py` 增至 65 项（Linux 65 passed）：新增 ITL p95/max 通过、超限失败、旧结果缺字段失败及 CLI 透传；现有 gate schema 断言更新为 1.4。
 - CI 回归门禁冒烟追加 `--max-itl-p95-ms 100000 --max-itl-max-ms 100000` 兼容性检查；README 新增 v0.17.0 说明并更新已知限制。
-
-# Changelog
 
 ## v0.16.0 — 2026-12-27
 

@@ -4,8 +4,8 @@
 Measures per concurrency level (closed-loop) or per target request rate
 (open-loop): TTFT p50/p90/p95/p99 (ms), TPOT p50/p95/p99 (ms/token),
 output tok/s, req/s, latency p50/p95/p99, failure rate.
-Optional SLO mode (--slo-ttft-ms/--slo-tpot-ms) also reports SLO attainment
-and goodput (requests meeting both SLOs per wall-clock second).
+Optional SLO mode (--slo-ttft-ms/--slo-tpot-ms/--slo-itl-p95-ms) also reports SLO
+attainment and goodput (requests meeting all enabled SLOs per wall-clock second).
 
 Usage:
   python bench.py --base-url http://127.0.0.1:8000 --model Qwen/Qwen2.5-7B-Instruct \
@@ -52,8 +52,8 @@ Notes:
     requests missing either are reported as truncated. --strict-stream turns
     such incomplete streams into failures (error_kind=truncated).
   * Inter-token latency (ITL) is sampled from actual SSE token-chunk arrival
-    times within each HTTP round; levels report itl_p50/p95/p99/max_ms and
-    avg_itl_ms across successful requests.
+    times within each HTTP round; requests record itl_p95_ms and levels report
+    itl_p50/p95/p99/max_ms and avg_itl_ms across successful requests.
 """
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.13"
+SCHEMA_VERSION = "2.14"
 TOOL_EXEC_MODES = ("parallel", "sequential")
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_TOOL_RESULT = '{"ok":true}'
@@ -314,6 +314,36 @@ def percentile(xs: list[float], p: float) -> float:
     ordered = sorted(xs)
     rank = max(1, math.ceil((p / 100.0) * len(ordered)))
     return float(ordered[min(rank - 1, len(ordered) - 1)])
+
+
+def _request_itl_p95_ms(r: dict[str, Any]) -> float | None:
+    """Per-request ITL p95, falling back to ``itl_ms`` for synthetic/old rows."""
+    val = r.get("itl_p95_ms")
+    if isinstance(val, (int, float)):
+        return float(val)
+    vals = r.get("itl_ms")
+    if isinstance(vals, (list, tuple)):
+        nums = [float(v) for v in vals if isinstance(v, (int, float))]
+        if nums:
+            return round(percentile(nums, 95), 2)
+    return None
+
+
+def _meets_slo(
+    r: dict[str, Any],
+    ttft_limit: float | None,
+    tpot_limit: float | None,
+    itl_p95_limit: float | None,
+) -> bool:
+    if ttft_limit is not None and float(r.get("ttft_ms", 0.0)) > ttft_limit:
+        return False
+    if tpot_limit is not None and float(r.get("tpot_ms", 0.0)) > tpot_limit:
+        return False
+    if itl_p95_limit is not None:
+        itl_p95 = _request_itl_p95_ms(r)
+        if itl_p95 is None or itl_p95 > itl_p95_limit:
+            return False
+    return True
 
 
 def chat_completions_url(base_url: str) -> str:
@@ -628,7 +658,7 @@ async def one_request(
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.13"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.14"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -786,6 +816,7 @@ async def one_request(
         "finish_reason": finish_reason,
         "stream_complete": all_streams_complete,
         "itl_ms": itl_samples,
+        "itl_p95_ms": round(percentile(itl_samples, 95), 2) if itl_samples else None,
     }
 
 
@@ -1131,6 +1162,7 @@ def summarize_level(
     *,
     slo_ttft_ms: float | None = None,
     slo_tpot_ms: float | None = None,
+    slo_itl_p95_ms: float | None = None,
     load_mode: str = "closed",
     request_rate_rps: float | None = None,
     duration_s: float | None = None,
@@ -1172,19 +1204,13 @@ def summarize_level(
     )
     ttft_limit = float(slo_ttft_ms) if slo_ttft_ms and slo_ttft_ms > 0 else None
     tpot_limit = float(slo_tpot_ms) if slo_tpot_ms and slo_tpot_ms > 0 else None
-    slo_enabled = ttft_limit is not None or tpot_limit is not None
+    itl_p95_limit = float(slo_itl_p95_ms) if slo_itl_p95_ms and slo_itl_p95_ms > 0 else None
+    slo_enabled = ttft_limit is not None or tpot_limit is not None or itl_p95_limit is not None
     slo_ok: int | None = None
     slo_attainment: float | None = None
     goodput_rps: float | None = None
     if slo_enabled:
-        def _meets_slo(r: dict[str, Any]) -> bool:
-            if ttft_limit is not None and float(r.get("ttft_ms", 0.0)) > ttft_limit:
-                return False
-            if tpot_limit is not None and float(r.get("tpot_ms", 0.0)) > tpot_limit:
-                return False
-            return True
-
-        slo_ok = sum(1 for r in ok if _meets_slo(r))
+        slo_ok = sum(1 for r in ok if _meets_slo(r, ttft_limit, tpot_limit, itl_p95_limit))
         slo_attainment = round(slo_ok / n, 4) if n else 0.0
         goodput_rps = round(slo_ok / wall_s, 2) if wall_s > 0 else 0.0
     level = {
@@ -1226,6 +1252,7 @@ def summarize_level(
         "avg_prompt_tokens_server": round(sum(prompt_tokens) / len(prompt_tokens), 1) if prompt_tokens else None,
         "slo_ttft_ms": ttft_limit,
         "slo_tpot_ms": tpot_limit,
+        "slo_itl_p95_ms": itl_p95_limit,
         "slo_ok": slo_ok,
         "slo_attainment": slo_attainment,
         "goodput_rps": goodput_rps,
@@ -1256,6 +1283,7 @@ def summarize_timeseries(
     *,
     slo_ttft_ms: float | None = None,
     slo_tpot_ms: float | None = None,
+    slo_itl_p95_ms: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Bucket requests by finish time and compute per-bucket throughput/latency.
 
@@ -1277,7 +1305,8 @@ def summarize_timeseries(
 
     ttft_limit = float(slo_ttft_ms) if slo_ttft_ms and slo_ttft_ms > 0 else None
     tpot_limit = float(slo_tpot_ms) if slo_tpot_ms and slo_tpot_ms > 0 else None
-    slo_enabled = ttft_limit is not None or tpot_limit is not None
+    itl_p95_limit = float(slo_itl_p95_ms) if slo_itl_p95_ms and slo_itl_p95_ms > 0 else None
+    slo_enabled = ttft_limit is not None or tpot_limit is not None or itl_p95_limit is not None
     series: list[dict[str, Any]] = []
     for idx, rs in enumerate(buckets):
         ok = [r for r in rs if r.get("ok")]
@@ -1292,14 +1321,7 @@ def summarize_timeseries(
         slo_ok: int | None = None
         slo_attainment: float | None = None
         if slo_enabled:
-            def _meets(r: dict[str, Any]) -> bool:
-                if ttft_limit is not None and float(r.get("ttft_ms", 0.0)) > ttft_limit:
-                    return False
-                if tpot_limit is not None and float(r.get("tpot_ms", 0.0)) > tpot_limit:
-                    return False
-                return True
-
-            slo_ok = sum(1 for r in ok if _meets(r))
+            slo_ok = sum(1 for r in ok if _meets_slo(r, ttft_limit, tpot_limit, itl_p95_limit))
             slo_attainment = round(slo_ok / len(rs), 4) if rs else None
         series.append({
             "bucket": idx,
@@ -1374,6 +1396,7 @@ def _attach_timeseries(
     bucket_seconds: float,
     slo_ttft_ms: float,
     slo_tpot_ms: float,
+    slo_itl_p95_ms: float = 0.0,
 ) -> None:
     if bucket_seconds <= 0:
         return
@@ -1383,6 +1406,7 @@ def _attach_timeseries(
         wall_s,
         slo_ttft_ms=slo_ttft_ms,
         slo_tpot_ms=slo_tpot_ms,
+        slo_itl_p95_ms=slo_itl_p95_ms,
     )
     level["series"] = series
     level["stability"] = stability
@@ -1452,12 +1476,14 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
         args.output_tokens,
         slo_ttft_ms=getattr(args, "slo_ttft_ms", 0.0),
         slo_tpot_ms=getattr(args, "slo_tpot_ms", 0.0),
+        slo_itl_p95_ms=getattr(args, "slo_itl_p95_ms", 0.0),
     )
     _attach_timeseries(
         level, results, wall,
         getattr(args, "bucket_seconds", 0.0) or 0.0,
         getattr(args, "slo_ttft_ms", 0.0) or 0.0,
         getattr(args, "slo_tpot_ms", 0.0) or 0.0,
+        getattr(args, "slo_itl_p95_ms", 0.0) or 0.0,
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
@@ -1524,6 +1550,7 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
         args.output_tokens,
         slo_ttft_ms=getattr(args, "slo_ttft_ms", 0.0),
         slo_tpot_ms=getattr(args, "slo_tpot_ms", 0.0),
+        slo_itl_p95_ms=getattr(args, "slo_itl_p95_ms", 0.0),
     )
     level.update({
         "soak": True,
@@ -1535,6 +1562,7 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
         getattr(args, "bucket_seconds", 0.0) or 0.0,
         getattr(args, "slo_ttft_ms", 0.0) or 0.0,
         getattr(args, "slo_tpot_ms", 0.0) or 0.0,
+        getattr(args, "slo_itl_p95_ms", 0.0) or 0.0,
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
@@ -1634,6 +1662,7 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
         args.output_tokens,
         slo_ttft_ms=getattr(args, "slo_ttft_ms", 0.0),
         slo_tpot_ms=getattr(args, "slo_tpot_ms", 0.0),
+        slo_itl_p95_ms=getattr(args, "slo_itl_p95_ms", 0.0),
         load_mode="open",
         request_rate_rps=rate_rps,
         duration_s=args.duration,
@@ -1646,6 +1675,7 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
         getattr(args, "bucket_seconds", 0.0) or 0.0,
         getattr(args, "slo_ttft_ms", 0.0) or 0.0,
         getattr(args, "slo_tpot_ms", 0.0) or 0.0,
+        getattr(args, "slo_itl_p95_ms", 0.0) or 0.0,
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
@@ -1785,6 +1815,7 @@ async def run(args: argparse.Namespace) -> int:
         "warmup": args.warmup,
         "slo_ttft_ms": args.slo_ttft_ms if args.slo_ttft_ms > 0 else None,
         "slo_tpot_ms": args.slo_tpot_ms if args.slo_tpot_ms > 0 else None,
+        "slo_itl_p95_ms": args.slo_itl_p95_ms if args.slo_itl_p95_ms > 0 else None,
         "client": {
             "python": platform_mod.python_version(),
             "platform": platform_mod.platform(),
@@ -1889,6 +1920,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="optional TTFT SLO in ms; 0 disables SLO/goodput reporting")
     ap.add_argument("--slo-tpot-ms", type=float, default=0.0,
                     help="optional TPOT SLO in ms/token; 0 disables TPOT SLO check")
+    ap.add_argument("--slo-itl-p95-ms", type=float, default=0.0,
+                    help="optional per-request ITL p95 SLO in ms; requests without ITL samples fail this SLO; 0 disables")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--tag", default="run")
     ap.add_argument("--out", default="")
@@ -1932,8 +1965,8 @@ def main() -> int:
         raise SystemExit("--tool-delay-ms must be >= 0")
     if args.tool_delay_jitter_ms < 0:
         raise SystemExit("--tool-delay-jitter-ms must be >= 0")
-    if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0:
-        raise SystemExit("--slo-ttft-ms and --slo-tpot-ms must be >= 0 (0 disables)")
+    if args.slo_ttft_ms < 0 or args.slo_tpot_ms < 0 or args.slo_itl_p95_ms < 0:
+        raise SystemExit("--slo-ttft-ms, --slo-tpot-ms and --slo-itl-p95-ms must be >= 0 (0 disables)")
     args.prompt_records = None
     args.prompt_meta = None
     if args.prompt_file:

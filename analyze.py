@@ -211,6 +211,7 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "tool_exec_mode": r.get("tool_exec_mode"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
+            "slo_itl_p95_ms": r.get("slo_itl_p95_ms"),
             "peak": peak,
             "error_breakdown": [
                 {"level": level_label(level_key(lv)), "error_kinds": lv.get("error_kinds")}
@@ -490,6 +491,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                     limits.append(f"TTFT <= {lv['slo_ttft_ms']:g} ms")
                 if lv.get("slo_tpot_ms") is not None:
                     limits.append(f"TPOT <= {lv['slo_tpot_ms']:g} ms")
+                if lv.get("slo_itl_p95_ms") is not None:
+                    limits.append(f"ITL p95 <= {lv['slo_itl_p95_ms']:g} ms")
                 lines.append(
                     f"| {r.get('tag', '-')} | {level_label(key)} | {', '.join(limits) or '-'} | "
                     f"{lv.get('goodput_rps', 0)} | {float(lv.get('slo_attainment', 0)) * 100:.1f}% |"
