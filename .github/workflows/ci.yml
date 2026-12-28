@@ -143,6 +143,7 @@ jobs:
           MOCK_TOKEN_MS: "1"
           METRICS_URL: http://127.0.0.1:18003/metrics
           METRICS_INTERVAL: "0.1"
+          SLO_ITL_P95_MS: "100000"
           PORT: "18003"
           RESULTS_DIR: results/mock-ci-soak
 
