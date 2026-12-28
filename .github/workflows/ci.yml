@@ -189,3 +189,9 @@ jobs:
             --max-error-rate 0.5 --max-retry-rate 0.5 --max-truncated-rate 0.5 \
             --max-itl-p95-ms 100000 --max-itl-max-ms 100000 \
             --out results/mock-ci-truncated/gate.md --json-out results/mock-ci-truncated/gate.json
+          python gate.py \
+            --baseline results/mock-ci-tool-fail/mock_tp1_cache_on.json \
+            --candidate results/mock-ci-tool-fail/mock_tp1_cache_on.json \
+            --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 \
+            --max-tool-wait-increase-pct 100 \
+            --out results/mock-ci-tool-fail/gate.md --json-out results/mock-ci-tool-fail/gate.json
