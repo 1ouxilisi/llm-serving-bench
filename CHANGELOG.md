@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.27.0 — 2026-12-28
+
+- `gate.py` 新增可重复 `--tool-limit TOOL:METRIC=RATE`（RATE 0–1）：基于 v0.26 的档位 `tool_breakdown`，对指定工具的 `failure_rate`（`failed_attempts/attempts`）、`retry_rate`（`retries/attempts`）、`timeout_rate`（`timeout_attempts/attempts`）或 `deadline_rate`（`deadline_calls/attempts`）设候选绝对上限；逐档检查，基线有同名工具拆分时同步输出 delta。
+- 校验：`parse_tool_limits` 校验 `TOOL:METRIC=RATE` 格式、工具名非空、指标枚举、有限数值 0–1 与重复 `TOOL:METRIC`；非法参数在 `load_run` 阶段报错并以退出码 1 结束。候选缺少 `tool_breakdown`（提示需 bench.py v0.26+）、缺指定工具、`attempts<=0` 或分子字段缺失均判失败。
+- 输出：检查指标名 `tool[<tool>].<metric>`，Markdown 阈值行追加 `per-tool limits: ...`，表格按百分比格式显示基线与 delta；JSON `thresholds.tool_limits` 记录解析后的列表；gate schema 升至 `1.8`（bench schema 保持 `2.21`）。
+- Makefile `gate-tool-deadline` 与 CI deadline 门禁检查启用 `--tool-limit get_weather:deadline_rate=0.5 --tool-limit lookup_order:deadline_rate=0.5`；测试增至 97 项（Linux 97 passed）：新增 `test_gate_per_tool_limits`（四项指标/渲染/超限/缺工具/旧结果/零尝试/非法与重复参数/CLI 成功与失败），扩展 mock 端到端 deadline 门禁断言；全部 gate schema 断言更新至 1.8；README 新增 v0.27.0 章节并更新文件表、验证与已知限制。
+
 ## v0.26.0 — 2026-12-28
 
 - `bench.py` 新增按工具维度统计：`_simulate_tool_round` 的 outcome 记录工具名，`one_request` 新增请求级 `tool_stats`（按工具名汇总 `calls` / `attempts` / `retries` / `failed_calls` / `failed_attempts` / `timeout_calls` / `timeout_attempts` / `deadline_calls` / `deadline_attempts` / `total_wait_ms`）；`summarize_level` 在成功请求上聚合为档位 `tool_breakdown`（旧结果缺 `tool_stats` 时为空对象）。
