@@ -103,6 +103,19 @@ jobs:
           PORT: "18007"
           RESULTS_DIR: results/mock-ci-tool-jitter
 
+      - name: Run tool-failure retry mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          PROMPT_FILE: examples/tool_loop_delay_sample.jsonl
+          MAX_TOOL_ROUNDS: "2"
+          TOOL_FAIL_RATE: "1"
+          MAX_TOOL_RETRIES: "1"
+          TOOL_RETRY_BACKOFF_MS: "0"
+          NUM_PROMPTS: "4"
+          PORT: "18011"
+          RESULTS_DIR: results/mock-ci-tool-fail
+
       - name: Run transient-failure retry mock smoke test
         run: bash run_all.sh
         env:
