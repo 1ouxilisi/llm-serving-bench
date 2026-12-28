@@ -116,6 +116,21 @@ jobs:
           PORT: "18011"
           RESULTS_DIR: results/mock-ci-tool-fail
 
+      - name: Run tool-budget SLO mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          PROMPT_FILE: examples/tool_loop_delay_sample.jsonl
+          MAX_TOOL_ROUNDS: "2"
+          TOOL_FAIL_RATE: "1"
+          MAX_TOOL_RETRIES: "1"
+          TOOL_RETRY_BACKOFF_MS: "0"
+          SLO_MAX_TOOL_FAILED_CALLS: "1"
+          SLO_MAX_TOOL_RETRIES: "1"
+          NUM_PROMPTS: "4"
+          PORT: "18012"
+          RESULTS_DIR: results/mock-ci-tool-slo
+
       - name: Run transient-failure retry mock smoke test
         run: bash run_all.sh
         env:
