@@ -127,6 +127,7 @@ jobs:
           TOOL_RETRY_BACKOFF_MS: "0"
           SLO_MAX_TOOL_FAILED_CALLS: "1"
           SLO_MAX_TOOL_RETRIES: "1"
+          SLO_TOOL_LIMITS: "get_weather:max_call_wait_ms=160 lookup_order:max_call_wait_ms=60"
           NUM_PROMPTS: "4"
           PORT: "18012"
           RESULTS_DIR: results/mock-ci-tool-slo
