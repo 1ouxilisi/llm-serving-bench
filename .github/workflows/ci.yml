@@ -291,3 +291,9 @@ jobs:
             --tool-limit get_weather:avg_wait_ms=30 \
             --tool-limit lookup_order:max_call_wait_ms=40 \
             --out results/mock-ci-tool-deadline/gate.md --json-out results/mock-ci-tool-deadline/gate.json
+          python gate.py \
+            --baseline results/mock-ci-tool-slo/mock_tp1_cache_on.json \
+            --candidate results/mock-ci-tool-slo/mock_tp1_cache_on.json \
+            --slo-fail-limit request_failed=0 \
+            --slo-fail-limit 'tool[get_weather].max_call_wait_ms=0' \
+            --out results/mock-ci-tool-slo/gate.md --json-out results/mock-ci-tool-slo/gate.json
