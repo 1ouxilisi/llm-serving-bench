@@ -170,6 +170,19 @@ jobs:
           PORT: "18015"
           RESULTS_DIR: results/mock-ci-tool-exp-backoff
 
+      - name: Run tool deadline mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          PROMPT_FILE: examples/tool_deadline_sample.jsonl
+          MAX_TOOL_ROUNDS: "2"
+          MAX_TOOL_RETRIES: "3"
+          TOOL_RETRY_BACKOFF_MS: "10"
+          TOOL_DEADLINE_MS: "30"
+          NUM_PROMPTS: "4"
+          PORT: "18016"
+          RESULTS_DIR: results/mock-ci-tool-deadline
+
       - name: Run transient-failure retry mock smoke test
         run: bash run_all.sh
         env:
@@ -267,3 +280,9 @@ jobs:
             --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.75 \
             --max-tool-wait-increase-pct 0 \
             --out results/mock-ci-tool-exp-backoff/gate.md --json-out results/mock-ci-tool-exp-backoff/gate.json
+          python gate.py \
+            --baseline results/mock-ci-tool-deadline/mock_tp1_cache_on.json \
+            --candidate results/mock-ci-tool-deadline/mock_tp1_cache_on.json \
+            --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 \
+            --max-tool-deadline-rate 0.5 --max-tool-wait-increase-pct 0 \
+            --out results/mock-ci-tool-deadline/gate.md --json-out results/mock-ci-tool-deadline/gate.json
