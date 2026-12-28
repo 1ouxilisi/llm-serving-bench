@@ -31,7 +31,7 @@ mock-tool-fail:
 	MOCK=1 PROMPT_FILE=examples/tool_loop_delay_sample.jsonl MAX_TOOL_ROUNDS=2 TOOL_FAIL_RATE=1 MAX_TOOL_RETRIES=1 TOOL_RETRY_BACKOFF_MS=0 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-fail PORT=18020 bash run_all.sh
 
 mock-tool-slo:
-	MOCK=1 PROMPT_FILE=examples/tool_loop_delay_sample.jsonl MAX_TOOL_ROUNDS=2 TOOL_FAIL_RATE=1 MAX_TOOL_RETRIES=1 TOOL_RETRY_BACKOFF_MS=0 SLO_MAX_TOOL_FAILED_CALLS=1 SLO_MAX_TOOL_RETRIES=1 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-slo PORT=18021 bash run_all.sh
+	MOCK=1 PROMPT_FILE=examples/tool_loop_delay_sample.jsonl MAX_TOOL_ROUNDS=2 TOOL_FAIL_RATE=1 MAX_TOOL_RETRIES=1 TOOL_RETRY_BACKOFF_MS=0 SLO_MAX_TOOL_FAILED_CALLS=1 SLO_MAX_TOOL_RETRIES=1 SLO_TOOL_LIMITS="get_weather:max_call_wait_ms=160 lookup_order:max_call_wait_ms=60" NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-slo PORT=18021 bash run_all.sh
 
 mock-tool-timeout:
 	MOCK=1 PROMPT_FILE=examples/tool_timeout_policy_sample.jsonl MAX_TOOL_ROUNDS=2 TOOL_TIMEOUT_MS=100 MAX_TOOL_RETRIES=1 TOOL_RETRY_BACKOFF_MS=0 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-timeout PORT=18022 bash run_all.sh

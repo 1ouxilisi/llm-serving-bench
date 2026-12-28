@@ -85,13 +85,16 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.22"
+SCHEMA_VERSION = "2.23"
 TOOL_EXEC_MODES = ("parallel", "sequential")
 TOOL_POLICY_KEYS = (
     "fail_rate", "timeout_ms", "deadline_ms", "max_retries", "retry_backoff_ms",
     "retry_backoff_mode", "retry_backoff_max_ms",
 )
 TOOL_RETRY_BACKOFF_MODES = ("fixed", "exponential")
+SLO_TOOL_LIMIT_COUNT_METRICS = ("failed_calls", "retries", "timeout_calls", "deadline_calls")
+SLO_TOOL_LIMIT_WAIT_METRICS = ("max_call_wait_ms",)
+SLO_TOOL_LIMIT_METRICS = SLO_TOOL_LIMIT_COUNT_METRICS + SLO_TOOL_LIMIT_WAIT_METRICS
 RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_TOOL_RESULT = '{"ok":true}'
 DEFAULT_TOOL_ERROR = '{"error":"tool_failed"}'
@@ -442,6 +445,55 @@ def _request_itl_p95_ms(r: dict[str, Any]) -> float | None:
     return None
 
 
+def parse_slo_tool_limits(specs: list[str] | None) -> list[dict[str, Any]]:
+    """Parse repeatable TOOL:METRIC=VALUE per-tool SLO budgets."""
+    parsed: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in specs or []:
+        text = str(raw).strip()
+        if not text or "=" not in text:
+            raise ValueError(f"invalid --slo-tool-limit {raw!r}: expected TOOL:METRIC=VALUE")
+        left, _, right = text.partition("=")
+        if ":" not in left:
+            raise ValueError(f"invalid --slo-tool-limit {raw!r}: expected TOOL:METRIC=VALUE")
+        tool_name, _, metric = left.rpartition(":")
+        tool_name = tool_name.strip()
+        metric = metric.strip()
+        if not tool_name:
+            raise ValueError(f"invalid --slo-tool-limit {raw!r}: tool name is empty")
+        if metric not in SLO_TOOL_LIMIT_METRICS:
+            raise ValueError(
+                f"invalid --slo-tool-limit {raw!r}: metric must be one of "
+                f"{', '.join(SLO_TOOL_LIMIT_METRICS)}"
+            )
+        try:
+            value = float(right.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid --slo-tool-limit {raw!r}: value is not a number"
+            ) from exc
+        if not math.isfinite(value):
+            raise ValueError(f"invalid --slo-tool-limit {raw!r}: value must be finite")
+        if metric in SLO_TOOL_LIMIT_COUNT_METRICS:
+            if value < 0 or not value.is_integer():
+                raise ValueError(
+                    f"invalid --slo-tool-limit {raw!r}: count limit must be a non-negative integer"
+                )
+            limit: int | float = int(value)
+        else:
+            if value < 0:
+                raise ValueError(
+                    f"invalid --slo-tool-limit {raw!r}: latency limit must be >= 0 milliseconds"
+                )
+            limit = value
+        key = (tool_name, metric)
+        if key in seen:
+            raise ValueError(f"duplicate --slo-tool-limit for {tool_name}:{metric}")
+        seen.add(key)
+        parsed.append({"tool": tool_name, "metric": metric, "limit": limit})
+    return parsed
+
+
 def _meets_slo(
     r: dict[str, Any],
     ttft_limit: float | None,
@@ -449,6 +501,7 @@ def _meets_slo(
     itl_p95_limit: float | None,
     max_tool_failed_calls: int | None = None,
     max_tool_retries: int | None = None,
+    tool_limits: list[dict[str, Any]] | None = None,
 ) -> bool:
     if ttft_limit is not None and float(r.get("ttft_ms", 0.0)) > ttft_limit:
         return False
@@ -462,6 +515,31 @@ def _meets_slo(
         return False
     if max_tool_retries is not None and int(r.get("tool_retries", 0) or 0) > max_tool_retries:
         return False
+    if tool_limits:
+        raw_stats = r.get("tool_stats")
+        if not isinstance(raw_stats, dict):
+            return False
+        for item in tool_limits:
+            tool_name = str(item["tool"])
+            stat = raw_stats.get(tool_name)
+            if stat is None:
+                # The tool was not called by this request, so its per-call budget is unused.
+                continue
+            if not isinstance(stat, dict):
+                return False
+            metric = str(item["metric"])
+            limit = float(item["limit"])
+            raw_value = stat.get(metric)
+            if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                return False
+            value = float(raw_value)
+            if not math.isfinite(value):
+                return False
+            if metric in SLO_TOOL_LIMIT_COUNT_METRICS:
+                if int(raw_value) > int(limit):
+                    return False
+            elif value > limit:
+                return False
     return True
 
 
@@ -1047,7 +1125,7 @@ async def one_request(
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.22"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.23"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -1611,6 +1689,7 @@ def summarize_level(
     slo_itl_p95_ms: float | None = None,
     slo_max_tool_failed_calls: int | None = None,
     slo_max_tool_retries: int | None = None,
+    slo_tool_limits: list[dict[str, Any]] | None = None,
     load_mode: str = "closed",
     request_rate_rps: float | None = None,
     duration_s: float | None = None,
@@ -1688,9 +1767,11 @@ def summarize_level(
         if slo_max_tool_retries is not None and slo_max_tool_retries >= 0
         else None
     )
+    active_tool_limits = list(slo_tool_limits) if slo_tool_limits else None
     slo_enabled = (
         ttft_limit is not None or tpot_limit is not None or itl_p95_limit is not None
         or tool_failed_limit is not None or tool_retry_limit is not None
+        or active_tool_limits is not None
     )
     slo_ok: int | None = None
     slo_attainment: float | None = None
@@ -1699,7 +1780,7 @@ def summarize_level(
         slo_ok = sum(
             1 for r in ok
             if _meets_slo(r, ttft_limit, tpot_limit, itl_p95_limit,
-                          tool_failed_limit, tool_retry_limit)
+                          tool_failed_limit, tool_retry_limit, active_tool_limits)
         )
         slo_attainment = round(slo_ok / n, 4) if n else 0.0
         goodput_rps = round(slo_ok / wall_s, 2) if wall_s > 0 else 0.0
@@ -1745,6 +1826,7 @@ def summarize_level(
         "slo_itl_p95_ms": itl_p95_limit,
         "slo_max_tool_failed_calls": tool_failed_limit,
         "slo_max_tool_retries": tool_retry_limit,
+        "slo_tool_limits": active_tool_limits,
         "slo_ok": slo_ok,
         "slo_attainment": slo_attainment,
         "goodput_rps": goodput_rps,
@@ -1791,6 +1873,7 @@ def summarize_timeseries(
     slo_itl_p95_ms: float | None = None,
     slo_max_tool_failed_calls: int | None = None,
     slo_max_tool_retries: int | None = None,
+    slo_tool_limits: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Bucket requests by finish time and compute per-bucket throughput/latency.
 
@@ -1823,9 +1906,11 @@ def summarize_timeseries(
         if slo_max_tool_retries is not None and slo_max_tool_retries >= 0
         else None
     )
+    active_tool_limits = list(slo_tool_limits) if slo_tool_limits else None
     slo_enabled = (
         ttft_limit is not None or tpot_limit is not None or itl_p95_limit is not None
         or tool_failed_limit is not None or tool_retry_limit is not None
+        or active_tool_limits is not None
     )
     series: list[dict[str, Any]] = []
     for idx, rs in enumerate(buckets):
@@ -1844,7 +1929,7 @@ def summarize_timeseries(
             slo_ok = sum(
                 1 for r in ok
                 if _meets_slo(r, ttft_limit, tpot_limit, itl_p95_limit,
-                              tool_failed_limit, tool_retry_limit)
+                              tool_failed_limit, tool_retry_limit, active_tool_limits)
             )
             slo_attainment = round(slo_ok / len(rs), 4) if rs else None
         series.append({
@@ -1923,6 +2008,7 @@ def _attach_timeseries(
     slo_itl_p95_ms: float = 0.0,
     slo_max_tool_failed_calls: int = -1,
     slo_max_tool_retries: int = -1,
+    slo_tool_limits: list[dict[str, Any]] | None = None,
 ) -> None:
     if bucket_seconds <= 0:
         return
@@ -1935,6 +2021,7 @@ def _attach_timeseries(
         slo_itl_p95_ms=slo_itl_p95_ms,
         slo_max_tool_failed_calls=slo_max_tool_failed_calls,
         slo_max_tool_retries=slo_max_tool_retries,
+        slo_tool_limits=slo_tool_limits,
     )
     level["series"] = series
     level["stability"] = stability
@@ -2015,6 +2102,7 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
         slo_itl_p95_ms=getattr(args, "slo_itl_p95_ms", 0.0),
         slo_max_tool_failed_calls=getattr(args, "slo_max_tool_failed_calls", -1),
         slo_max_tool_retries=getattr(args, "slo_max_tool_retries", -1),
+        slo_tool_limits=getattr(args, "slo_tool_limits", None),
     )
     _attach_timeseries(
         level, results, wall,
@@ -2024,6 +2112,7 @@ async def run_level(args: argparse.Namespace, concurrency: int) -> dict[str, Any
         getattr(args, "slo_itl_p95_ms", 0.0) or 0.0,
         getattr(args, "slo_max_tool_failed_calls", -1),
         getattr(args, "slo_max_tool_retries", -1),
+        getattr(args, "slo_tool_limits", None),
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
@@ -2101,6 +2190,7 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
         slo_itl_p95_ms=getattr(args, "slo_itl_p95_ms", 0.0),
         slo_max_tool_failed_calls=getattr(args, "slo_max_tool_failed_calls", -1),
         slo_max_tool_retries=getattr(args, "slo_max_tool_retries", -1),
+        slo_tool_limits=getattr(args, "slo_tool_limits", None),
     )
     level.update({
         "soak": True,
@@ -2115,6 +2205,7 @@ async def run_soak_level(args: argparse.Namespace, concurrency: int) -> dict[str
         getattr(args, "slo_itl_p95_ms", 0.0) or 0.0,
         getattr(args, "slo_max_tool_failed_calls", -1),
         getattr(args, "slo_max_tool_retries", -1),
+        getattr(args, "slo_tool_limits", None),
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
@@ -2225,6 +2316,7 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
         slo_itl_p95_ms=getattr(args, "slo_itl_p95_ms", 0.0),
         slo_max_tool_failed_calls=getattr(args, "slo_max_tool_failed_calls", -1),
         slo_max_tool_retries=getattr(args, "slo_max_tool_retries", -1),
+        slo_tool_limits=getattr(args, "slo_tool_limits", None),
         load_mode="open",
         request_rate_rps=rate_rps,
         duration_s=args.duration,
@@ -2240,6 +2332,7 @@ async def run_open_level(args: argparse.Namespace, rate_rps: float, level_index:
         getattr(args, "slo_itl_p95_ms", 0.0) or 0.0,
         getattr(args, "slo_max_tool_failed_calls", -1),
         getattr(args, "slo_max_tool_retries", -1),
+        getattr(args, "slo_tool_limits", None),
     )
     if sampler is not None:
         level["server_metrics"] = await sampler.finish(wall)
@@ -2393,6 +2486,7 @@ async def run(args: argparse.Namespace) -> int:
         "slo_max_tool_retries": (
             args.slo_max_tool_retries if args.slo_max_tool_retries >= 0 else None
         ),
+        "slo_tool_limits": args.slo_tool_limits or None,
         "client": {
             "python": platform_mod.python_version(),
             "platform": platform_mod.platform(),
@@ -2517,6 +2611,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="optional max exhausted tool-failed calls (tool_failed_calls) per request for SLO; -1 disables, 0 requires none")
     ap.add_argument("--slo-max-tool-retries", type=int, default=-1,
                     help="optional max tool retries (tool_retries) per request for SLO; -1 disables, 0 requires no retries")
+    ap.add_argument("--slo-tool-limit", action="append", default=[], metavar="TOOL:METRIC=VALUE",
+                    help="repeatable per-tool per-request SLO budget; METRIC is failed_calls, retries, timeout_calls, deadline_calls (non-negative int) or max_call_wait_ms (>=0 ms)")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--tag", default="run")
     ap.add_argument("--out", default="")
@@ -2578,6 +2674,10 @@ def main() -> int:
         raise SystemExit("--slo-ttft-ms, --slo-tpot-ms and --slo-itl-p95-ms must be >= 0 (0 disables)")
     if args.slo_max_tool_failed_calls < -1 or args.slo_max_tool_retries < -1:
         raise SystemExit("--slo-max-tool-failed-calls and --slo-max-tool-retries must be >= -1 (-1 disables)")
+    try:
+        args.slo_tool_limits = parse_slo_tool_limits(args.slo_tool_limit)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     args.prompt_records = None
     args.prompt_meta = None
     if args.prompt_file:

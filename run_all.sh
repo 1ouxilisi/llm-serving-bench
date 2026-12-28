@@ -12,6 +12,7 @@
 #   WARMUP=2  COOLDOWN=0  TAG_PREFIX=""  CONTINUE_ON_ERROR=0
 #   SLO_TTFT_MS=0  SLO_TPOT_MS=0  SLO_ITL_P95_MS=0  (0 disables SLO/goodput columns)
 #   SLO_MAX_TOOL_FAILED_CALLS=-1  SLO_MAX_TOOL_RETRIES=-1  (per-request tool budgets for SLO; -1 disables, 0 requires none)
+#   SLO_TOOL_LIMITS=""  (space-separated repeatable TOOL:METRIC=VALUE per-tool SLO budgets, e.g. "get_weather:max_call_wait_ms=100 lookup_order:failed_calls=0")
 #   TOOL_FAIL_RATE=0  MAX_TOOL_RETRIES=0  TOOL_RETRY_BACKOFF_MS=50  (simulated tool faults)
 #   TOOL_RETRY_BACKOFF_MODE=fixed|exponential  TOOL_RETRY_BACKOFF_MAX_MS=2000  (global tool retry backoff shape)
 #   TOOL_TIMEOUT_MS=0  (global per-attempt tool timeout budget in ms; 0 disables; JSONL tool_policies can override per tool)
@@ -58,6 +59,7 @@ SLO_TPOT_MS="${SLO_TPOT_MS:-0}"
 SLO_ITL_P95_MS="${SLO_ITL_P95_MS:-0}"
 SLO_MAX_TOOL_FAILED_CALLS="${SLO_MAX_TOOL_FAILED_CALLS:--1}"
 SLO_MAX_TOOL_RETRIES="${SLO_MAX_TOOL_RETRIES:--1}"
+SLO_TOOL_LIMITS="${SLO_TOOL_LIMITS:-}"
 LOAD_MODE="${LOAD_MODE:-closed}"
 REQUEST_RATES="${REQUEST_RATES:-2,4,8}"
 DURATION="${DURATION:-5}"
@@ -197,6 +199,12 @@ for tp in $TPS; do
     )
     if [[ -n "$PROMPT_FILE" ]]; then
       bench_args+=(--prompt-file "$PROMPT_FILE")
+    fi
+    if [[ -n "$SLO_TOOL_LIMITS" ]]; then
+      read -r -a slo_tool_limit_arr <<< "$SLO_TOOL_LIMITS"
+      for spec in "${slo_tool_limit_arr[@]}"; do
+        bench_args+=(--slo-tool-limit "$spec")
+      done
     fi
     if [[ "$MAX_TOOL_ROUNDS" != "1" ]]; then
       bench_args+=(--max-tool-rounds "$MAX_TOOL_ROUNDS")

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.29.0 — 2026-12-28
+
+- `bench.py` 新增按工具 SLO 预算：可重复 CLI `--slo-tool-limit TOOL:METRIC=VALUE`，支持 `failed_calls`/`retries`/`timeout_calls`/`deadline_calls`（非负整数）与 `max_call_wait_ms`（有限 >=0 毫秒）；`parse_slo_tool_limits` 校验格式、空工具名、未知指标、负值、非整数 count、NaN/inf 与重复 `TOOL:METRIC`，非法参数启动时报错。
+- `_meets_slo` 扩展支持 `tool_limits`：启用后旧结果缺 `tool_stats` 判不达标；请求未调用的工具跳过（预算未使用），有统计时检查字段存在且为有限数值，count 指标按 `int(value) > int(limit)`、等待指标按 `value > limit` 判超限，与已有 SLO 指标共同决定 `slo_ok`。
+- `summarize_level` / `summarize_timeseries` / `_attach_timeseries` 与 open/soak 路径传递 `slo_tool_limits`；档位 JSON、顶层 JSON、`summary.json` run 保留 `slo_tool_limits`（未配置为 `null`）；bench schema 升至 `2.23`，User-Agent 升至 `llm-serving-bench/2.23`（gate schema 保持 `1.9`）。
+- `analyze.py` 的 SLO 表 limits 追加 `tool[TOOL].METRIC <= VALUE`（`max_call_wait_ms` 带 ` ms` 后缀）；summary runs 保留 `slo_tool_limits`；`run_all.sh` 新增 `SLO_TOOL_LIMITS`（空格分隔多个 spec）透传。
+- Makefile `mock-tool-slo` 与 CI tool-slo 冒烟启用 `SLO_TOOL_LIMITS="get_weather:max_call_wait_ms=160 lookup_order:max_call_wait_ms=60"`；测试增至 100 项（Linux 100 passed）：新增 `test_slo_per_tool_limits_and_validation`（解析与非法校验、等待/计数/组合/超时/未调用工具/旧结果缺 `tool_stats`、时间桶与稳定性），扩展报告与 mock 端到端断言；全部 schema 断言更新至 2.23；README 新增 v0.29.0 章节并更新参数、环境变量、文件表、验证与已知限制。
+
 ## v0.28.0 — 2026-12-28
 
 - `bench.py` 请求级 `tool_stats` 与档位 `tool_breakdown` 新增每个工具的 `avg_wait_ms`（`total_wait_ms/calls`，1 位小数）与 `max_call_wait_ms`（每个逻辑工具调用等待峰值，含重试/退避/deadline 截断等待）；`summarize_level` 聚合时保留各请求峰值最大值；`_finalize_tool_stats` 统一输出字段顺序。bench schema 升至 `2.22`，User-Agent 升至 `llm-serving-bench/2.22`。
