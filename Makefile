@@ -76,7 +76,7 @@ gate-tool-retry-policy:
 	python3 gate.py --baseline results/mock-tool-retry-policy/mock_tp1_cache_on.json --candidate results/mock-tool-retry-policy/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 --max-tool-wait-increase-pct 0 --out results/mock-tool-retry-policy/gate.md --json-out results/mock-tool-retry-policy/gate.json
 
 gate-tool-deadline:
-	python3 gate.py --baseline results/mock-tool-deadline/mock_tp1_cache_on.json --candidate results/mock-tool-deadline/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 --max-tool-deadline-rate 0.5 --max-tool-wait-increase-pct 0 --tool-limit get_weather:deadline_rate=0.5 --tool-limit lookup_order:deadline_rate=0.5 --out results/mock-tool-deadline/gate.md --json-out results/mock-tool-deadline/gate.json
+	python3 gate.py --baseline results/mock-tool-deadline/mock_tp1_cache_on.json --candidate results/mock-tool-deadline/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 --max-tool-deadline-rate 0.5 --max-tool-wait-increase-pct 0 --tool-limit get_weather:deadline_rate=0.5 --tool-limit lookup_order:deadline_rate=0.5 --tool-limit get_weather:avg_wait_ms=30 --tool-limit lookup_order:max_call_wait_ms=40 --out results/mock-tool-deadline/gate.md --json-out results/mock-tool-deadline/gate.json
 
 gate-tool-exp-backoff:
 	python3 gate.py --baseline results/mock-tool-exp-backoff/mock_tp1_cache_on.json --candidate results/mock-tool-exp-backoff/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.75 --max-tool-wait-increase-pct 0 --out results/mock-tool-exp-backoff/gate.md --json-out results/mock-tool-exp-backoff/gate.json

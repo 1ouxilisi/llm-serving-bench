@@ -85,7 +85,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.21"
+SCHEMA_VERSION = "2.22"
 TOOL_EXEC_MODES = ("parallel", "sequential")
 TOOL_POLICY_KEYS = (
     "fail_rate", "timeout_ms", "deadline_ms", "max_retries", "retry_backoff_ms",
@@ -687,6 +687,7 @@ TOOL_STAT_INT_FIELDS = (
 def _empty_tool_stat() -> dict[str, Any]:
     stat: dict[str, Any] = {field: 0 for field in TOOL_STAT_INT_FIELDS}
     stat["total_wait_ms"] = 0.0
+    stat["max_call_wait_ms"] = 0.0
     return stat
 
 
@@ -701,14 +702,23 @@ def _add_tool_stat(acc: dict[str, dict[str, Any]], name: str, outcome: dict[str,
     stat["timeout_attempts"] += int(outcome.get("timeout_attempts", 0) or 0)
     stat["deadline_calls"] += 1 if outcome.get("deadline_exceeded") else 0
     stat["deadline_attempts"] += int(outcome.get("deadline_attempts", 0) or 0)
-    stat["total_wait_ms"] += float(outcome.get("wait_ms", 0.0) or 0.0)
+    wait_ms = float(outcome.get("wait_ms", 0.0) or 0.0)
+    stat["total_wait_ms"] += wait_ms
+    stat["max_call_wait_ms"] = max(float(stat.get("max_call_wait_ms", 0.0) or 0.0), wait_ms)
 
 
 def _finalize_tool_stats(acc: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for name in sorted(acc):
-        stat = dict(acc[name])
-        stat["total_wait_ms"] = round(float(stat.get("total_wait_ms", 0.0) or 0.0), 1)
+        raw = acc[name]
+        stat: dict[str, Any] = {
+            field: int(raw.get(field, 0) or 0) for field in TOOL_STAT_INT_FIELDS
+        }
+        calls = stat["calls"]
+        total_wait = round(float(raw.get("total_wait_ms", 0.0) or 0.0), 1)
+        stat["avg_wait_ms"] = round(total_wait / calls, 1) if calls > 0 else 0.0
+        stat["max_call_wait_ms"] = round(float(raw.get("max_call_wait_ms", 0.0) or 0.0), 1)
+        stat["total_wait_ms"] = total_wait
         out[name] = stat
     return out
 
@@ -1037,7 +1047,7 @@ async def one_request(
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.21"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.22"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -1638,6 +1648,10 @@ def summarize_level(
             for field in TOOL_STAT_INT_FIELDS:
                 stat[field] += int(raw_stat.get(field, 0) or 0)
             stat["total_wait_ms"] += float(raw_stat.get("total_wait_ms", 0.0) or 0.0)
+            stat["max_call_wait_ms"] = max(
+                float(stat.get("max_call_wait_ms", 0.0) or 0.0),
+                float(raw_stat.get("max_call_wait_ms", 0.0) or 0.0),
+            )
     tool_breakdown = _finalize_tool_stats(tool_breakdown_acc)
     rounds_vals = [max(1, int(r.get("rounds", 1) or 1)) for r in ok]
     tool_waits = [float(r.get("tool_wait_ms", 0.0) or 0.0) for r in ok]

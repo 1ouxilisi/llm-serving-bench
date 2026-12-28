@@ -390,6 +390,13 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                     timeout_calls = int(raw_stat.get("timeout_calls", 0) or 0)
                     deadline_calls = int(raw_stat.get("deadline_calls", 0) or 0)
                     total_wait = float(raw_stat.get("total_wait_ms", 0.0) or 0.0)
+                    raw_avg_wait = raw_stat.get("avg_wait_ms")
+                    if isinstance(raw_avg_wait, (int, float)):
+                        avg_wait = float(raw_avg_wait)
+                    else:
+                        avg_wait = total_wait / calls if calls > 0 else 0.0
+                    raw_max_wait = raw_stat.get("max_call_wait_ms")
+                    max_wait = float(raw_max_wait) if isinstance(raw_max_wait, (int, float)) else None
                     detail = f"{tool_name}: {calls} calls"
                     if attempts > 0:
                         detail += f" / {attempts} attempts"
@@ -406,6 +413,10 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                             detail += f" ({', '.join(sub)})"
                     if total_wait > 0:
                         detail += f" / {total_wait:.1f} ms wait"
+                        wait_bits = [f"avg {avg_wait:.1f} ms"]
+                        if max_wait is not None:
+                            wait_bits.append(f"max {max_wait:.1f} ms")
+                        detail += f" ({', '.join(wait_bits)})"
                     parts.append(detail)
                 if parts:
                     notes.append(

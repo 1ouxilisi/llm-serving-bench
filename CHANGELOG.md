@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.28.0 — 2026-12-28
+
+- `bench.py` 请求级 `tool_stats` 与档位 `tool_breakdown` 新增每个工具的 `avg_wait_ms`（`total_wait_ms/calls`，1 位小数）与 `max_call_wait_ms`（每个逻辑工具调用等待峰值，含重试/退避/deadline 截断等待）；`summarize_level` 聚合时保留各请求峰值最大值；`_finalize_tool_stats` 统一输出字段顺序。bench schema 升至 `2.22`，User-Agent 升至 `llm-serving-bench/2.22`。
+- `analyze.py` 的 `Per-tool stats` 在累计等待后追加 `(avg X ms, max Y ms)`；旧结果缺 `avg_wait_ms` 时回退用 `total_wait_ms/calls`，缺 `max_call_wait_ms` 时省略 max 段。
+- `gate.py` 的 `--tool-limit TOOL:METRIC=VALUE` 扩展支持 `avg_wait_ms` 与 `max_call_wait_ms` 毫秒上限（`VALUE >= 0`）；旧拆分可回退算均值，峰值字段缺失明确提示需 bench.py v0.28+；负值/非数值加载期报错。Markdown 表格与阈值行支持毫秒格式，JSON `thresholds.tool_limits` 保存原值；gate schema 升至 `1.9`。
+- Makefile `gate-tool-deadline` 与 CI deadline 门禁追加 `get_weather:avg_wait_ms=30`、`lookup_order:max_call_wait_ms=40`；测试增至 99 项（Linux 99 passed）：新增每工具均值/峰值计算、`test_gate_per_tool_wait_limits`（通过/超限/旧结果回退与峰值缺失/零 calls/负值），扩展 deadline mock 与按工具统计测试断言；全部 schema 断言更新至 2.22 / gate 1.9；README 新增 v0.28.0 章节并更新参数、文件表、验证与已知限制。
+
 ## v0.27.0 — 2026-12-28
 
 - `gate.py` 新增可重复 `--tool-limit TOOL:METRIC=RATE`（RATE 0–1）：基于 v0.26 的档位 `tool_breakdown`，对指定工具的 `failure_rate`（`failed_attempts/attempts`）、`retry_rate`（`retries/attempts`）、`timeout_rate`（`timeout_attempts/attempts`）或 `deadline_rate`（`deadline_calls/attempts`）设候选绝对上限；逐档检查，基线有同名工具拆分时同步输出 delta。
