@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.30.0 — 2026-12-28
+
+- `bench.py` 新增 `_slo_failure_reasons` 统一收集失败条件，`_meets_slo` 改为 `not _slo_failure_reasons(...)` 保持原判定；`summarize_level` 在启用 SLO 时新增档位 `slo_fail_counts`（`dict[str, int]`，键排序）：`ttft_ms`、`tpot_ms`、`itl_p95_ms`、`tool_failed_calls`、`tool_retries`、`tool_stats`、`tool[TOOL].METRIC` 与 HTTP 失败请求的 `request_failed`；未启用 SLO 为 `null`，全部达标为 `{}`。
+- `analyze.py` 第 5 节 SLO 表新增 `Failure attribution` 列，按次数降序（同次数按名称）输出 `key=N`，无失败或旧结果缺字段显示 `-`；`summary.json` 的 `peak` 保留 `slo_fail_counts`。
+- bench schema 升至 `2.24`，User-Agent 升至 `llm-serving-bench/2.24`（gate schema 保持 `1.9`）。
+- 测试增至 101 项（Linux 101 passed）：新增 `test_slo_failure_attribution`（多条件命中、旧结果缺 `tool_stats`、ITL 无样本、HTTP 失败 `request_failed`、未启用为 null），扩展报告与 mock 端到端断言；全部 schema 断言更新至 2.24；README 新增 v0.30.0 章节并更新参数/文件表/验证/已知限制。
+
 ## v0.29.0 — 2026-12-28
 
 - `bench.py` 新增按工具 SLO 预算：可重复 CLI `--slo-tool-limit TOOL:METRIC=VALUE`，支持 `failed_calls`/`retries`/`timeout_calls`/`deadline_calls`（非负整数）与 `max_call_wait_ms`（有限 >=0 毫秒）；`parse_slo_tool_limits` 校验格式、空工具名、未知指标、负值、非整数 count、NaN/inf 与重复 `TOOL:METRIC`，非法参数启动时报错。

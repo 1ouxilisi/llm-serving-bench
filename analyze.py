@@ -641,8 +641,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "",
             "> SLO attainment = SLO-meeting requests / all requests; goodput = SLO-meeting successful requests per wall-clock second.",
             "",
-            "| tag | level | SLO limits | goodput rps | SLO attainment |",
-            "|---|---|---|---|---|",
+            "| tag | level | SLO limits | goodput rps | SLO attainment | Failure attribution |",
+            "|---|---|---|---|---|---|",
         ])
         for r in slo_runs:
             for key, lv in sorted(level_map(r).items(), key=lambda kv: level_sort_key(kv[0])):
@@ -669,9 +669,18 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                         continue
                     suffix = " ms" if metric == "max_call_wait_ms" else ""
                     limits.append(f"tool[{tool_name}].{metric} <= {limit:g}{suffix}")
+                fail_counts = lv.get("slo_fail_counts")
+                fail_items: list[tuple[str, int]] = []
+                if isinstance(fail_counts, dict):
+                    for reason, count in fail_counts.items():
+                        if isinstance(count, (int, float)) and int(count) > 0:
+                            fail_items.append((str(reason), int(count)))
+                fail_items.sort(key=lambda kv: (-kv[1], kv[0]))
+                fail_text = ", ".join(f"{k}={v}" for k, v in fail_items) or "-"
                 lines.append(
                     f"| {r.get('tag', '-')} | {level_label(key)} | {', '.join(limits) or '-'} | "
-                    f"{lv.get('goodput_rps', 0)} | {float(lv.get('slo_attainment', 0)) * 100:.1f}% |"
+                    f"{lv.get('goodput_rps', 0)} | {float(lv.get('slo_attainment', 0)) * 100:.1f}% | "
+                    f"{fail_text} |"
                 )
         lines.append("")
 

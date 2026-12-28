@@ -85,7 +85,7 @@ from typing import Any
 
 import aiohttp
 
-SCHEMA_VERSION = "2.23"
+SCHEMA_VERSION = "2.24"
 TOOL_EXEC_MODES = ("parallel", "sequential")
 TOOL_POLICY_KEYS = (
     "fail_rate", "timeout_ms", "deadline_ms", "max_retries", "retry_backoff_ms",
@@ -494,6 +494,66 @@ def parse_slo_tool_limits(specs: list[str] | None) -> list[dict[str, Any]]:
     return parsed
 
 
+def _slo_failure_reasons(
+    r: dict[str, Any],
+    ttft_limit: float | None,
+    tpot_limit: float | None,
+    itl_p95_limit: float | None,
+    max_tool_failed_calls: int | None = None,
+    max_tool_retries: int | None = None,
+    tool_limits: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    reasons: list[str] = []
+
+    def add(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    if ttft_limit is not None and float(r.get("ttft_ms", 0.0)) > ttft_limit:
+        add("ttft_ms")
+    if tpot_limit is not None and float(r.get("tpot_ms", 0.0)) > tpot_limit:
+        add("tpot_ms")
+    if itl_p95_limit is not None:
+        itl_p95 = _request_itl_p95_ms(r)
+        if itl_p95 is None or itl_p95 > itl_p95_limit:
+            add("itl_p95_ms")
+    if max_tool_failed_calls is not None and int(r.get("tool_failed_calls", 0) or 0) > max_tool_failed_calls:
+        add("tool_failed_calls")
+    if max_tool_retries is not None and int(r.get("tool_retries", 0) or 0) > max_tool_retries:
+        add("tool_retries")
+    if tool_limits:
+        raw_stats = r.get("tool_stats")
+        if not isinstance(raw_stats, dict):
+            add("tool_stats")
+        else:
+            for item in tool_limits:
+                tool_name = str(item["tool"])
+                stat = raw_stats.get(tool_name)
+                if stat is None:
+                    # The tool was not called by this request, so its per-call budget is unused.
+                    continue
+                metric = str(item["metric"])
+                key = f"tool[{tool_name}].{metric}"
+                if not isinstance(stat, dict):
+                    add(key)
+                    continue
+                limit = float(item["limit"])
+                raw_value = stat.get(metric)
+                if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+                    add(key)
+                    continue
+                value = float(raw_value)
+                if not math.isfinite(value):
+                    add(key)
+                    continue
+                if metric in SLO_TOOL_LIMIT_COUNT_METRICS:
+                    if int(raw_value) > int(limit):
+                        add(key)
+                elif value > limit:
+                    add(key)
+    return reasons
+
+
 def _meets_slo(
     r: dict[str, Any],
     ttft_limit: float | None,
@@ -503,45 +563,10 @@ def _meets_slo(
     max_tool_retries: int | None = None,
     tool_limits: list[dict[str, Any]] | None = None,
 ) -> bool:
-    if ttft_limit is not None and float(r.get("ttft_ms", 0.0)) > ttft_limit:
-        return False
-    if tpot_limit is not None and float(r.get("tpot_ms", 0.0)) > tpot_limit:
-        return False
-    if itl_p95_limit is not None:
-        itl_p95 = _request_itl_p95_ms(r)
-        if itl_p95 is None or itl_p95 > itl_p95_limit:
-            return False
-    if max_tool_failed_calls is not None and int(r.get("tool_failed_calls", 0) or 0) > max_tool_failed_calls:
-        return False
-    if max_tool_retries is not None and int(r.get("tool_retries", 0) or 0) > max_tool_retries:
-        return False
-    if tool_limits:
-        raw_stats = r.get("tool_stats")
-        if not isinstance(raw_stats, dict):
-            return False
-        for item in tool_limits:
-            tool_name = str(item["tool"])
-            stat = raw_stats.get(tool_name)
-            if stat is None:
-                # The tool was not called by this request, so its per-call budget is unused.
-                continue
-            if not isinstance(stat, dict):
-                return False
-            metric = str(item["metric"])
-            limit = float(item["limit"])
-            raw_value = stat.get(metric)
-            if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
-                return False
-            value = float(raw_value)
-            if not math.isfinite(value):
-                return False
-            if metric in SLO_TOOL_LIMIT_COUNT_METRICS:
-                if int(raw_value) > int(limit):
-                    return False
-            elif value > limit:
-                return False
-    return True
-
+    return not _slo_failure_reasons(
+        r, ttft_limit, tpot_limit, itl_p95_limit,
+        max_tool_failed_calls, max_tool_retries, tool_limits,
+    )
 
 def chat_completions_url(base_url: str) -> str:
     base = base_url.rstrip("/")
@@ -1125,7 +1150,7 @@ async def one_request(
     chat_messages: list[dict[str, Any]] = [
         dict(m) for m in (messages if messages is not None else [{"role": "user", "content": prompt or ""}])
     ]
-    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.23"}
+    headers = {"Accept": "text/event-stream", "User-Agent": "llm-serving-bench/2.24"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
@@ -1775,13 +1800,23 @@ def summarize_level(
     )
     slo_ok: int | None = None
     slo_attainment: float | None = None
+    slo_fail_counts: dict[str, int] | None = None
     goodput_rps: float | None = None
     if slo_enabled:
-        slo_ok = sum(
-            1 for r in ok
-            if _meets_slo(r, ttft_limit, tpot_limit, itl_p95_limit,
-                          tool_failed_limit, tool_retry_limit, active_tool_limits)
-        )
+        fail_counts: dict[str, int] = {}
+        slo_ok = 0
+        for r in ok:
+            reasons = _slo_failure_reasons(
+                r, ttft_limit, tpot_limit, itl_p95_limit,
+                tool_failed_limit, tool_retry_limit, active_tool_limits,
+            )
+            if not reasons:
+                slo_ok += 1
+            for reason in reasons:
+                fail_counts[reason] = fail_counts.get(reason, 0) + 1
+        if fails:
+            fail_counts["request_failed"] = len(fails)
+        slo_fail_counts = dict(sorted(fail_counts.items()))
         slo_attainment = round(slo_ok / n, 4) if n else 0.0
         goodput_rps = round(slo_ok / wall_s, 2) if wall_s > 0 else 0.0
     level = {
@@ -1829,6 +1864,7 @@ def summarize_level(
         "slo_tool_limits": active_tool_limits,
         "slo_ok": slo_ok,
         "slo_attainment": slo_attainment,
+        "slo_fail_counts": slo_fail_counts,
         "goodput_rps": goodput_rps,
         "tool_call_requests": tool_requests,
         "tool_call_rate": round(tool_requests / n, 4) if n else 0.0,
