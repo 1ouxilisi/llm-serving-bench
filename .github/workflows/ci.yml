@@ -156,6 +156,20 @@ jobs:
           PORT: "18014"
           RESULTS_DIR: results/mock-ci-tool-retry-policy
 
+      - name: Run tool exponential backoff mock smoke test
+        run: bash run_all.sh
+        env:
+          MOCK: "1"
+          PROMPT_FILE: examples/tool_exp_backoff_sample.jsonl
+          MAX_TOOL_ROUNDS: "2"
+          MAX_TOOL_RETRIES: "3"
+          TOOL_RETRY_BACKOFF_MS: "10"
+          TOOL_RETRY_BACKOFF_MODE: exponential
+          TOOL_RETRY_BACKOFF_MAX_MS: "25"
+          NUM_PROMPTS: "4"
+          PORT: "18015"
+          RESULTS_DIR: results/mock-ci-tool-exp-backoff
+
       - name: Run transient-failure retry mock smoke test
         run: bash run_all.sh
         env:
@@ -247,3 +261,9 @@ jobs:
             --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 \
             --max-tool-wait-increase-pct 0 \
             --out results/mock-ci-tool-retry-policy/gate.md --json-out results/mock-ci-tool-retry-policy/gate.json
+          python gate.py \
+            --baseline results/mock-ci-tool-exp-backoff/mock_tp1_cache_on.json \
+            --candidate results/mock-ci-tool-exp-backoff/mock_tp1_cache_on.json \
+            --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.75 \
+            --max-tool-wait-increase-pct 0 \
+            --out results/mock-ci-tool-exp-backoff/gate.md --json-out results/mock-ci-tool-exp-backoff/gate.json
