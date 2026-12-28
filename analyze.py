@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 POLICY_KEY_ORDER = (
-    "fail_rate", "timeout_ms", "max_retries", "retry_backoff_ms",
+    "fail_rate", "timeout_ms", "deadline_ms", "max_retries", "retry_backoff_ms",
     "retry_backoff_mode", "retry_backoff_max_ms",
 )
 
@@ -163,6 +163,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             or int(lv.get("tool_failed_attempts", 0) or 0) > 0
             or int(lv.get("tool_timeout_attempts", 0) or 0) > 0
             or int(lv.get("tool_timeout_calls", 0) or 0) > 0
+            or int(lv.get("tool_deadline_attempts", 0) or 0) > 0
+            or int(lv.get("tool_deadline_calls", 0) or 0) > 0
             for lv in r.get("levels", [])
         )
         for r in runs
@@ -233,6 +235,7 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "tool_retry_backoff_mode": r.get("tool_retry_backoff_mode"),
             "tool_retry_backoff_max_ms": r.get("tool_retry_backoff_max_ms"),
             "tool_timeout_ms": r.get("tool_timeout_ms"),
+            "tool_deadline_ms": r.get("tool_deadline_ms"),
             "tool_exec_mode": r.get("tool_exec_mode"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
             "slo_tpot_ms": r.get("slo_tpot_ms"),
@@ -317,9 +320,15 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             failed_calls = int(peak.get("tool_failed_calls", 0) or 0)
             tool_retries = int(peak.get("tool_retries", 0) or 0)
             timeout_calls = int(peak.get("tool_timeout_calls", 0) or 0)
+            deadline_calls = int(peak.get("tool_deadline_calls", 0) or 0)
             failed_txt = f"{failed_calls} failed"
+            details = []
             if timeout_calls > 0:
-                failed_txt += f" ({timeout_calls} timeout)"
+                details.append(f"{timeout_calls} timeout")
+            if deadline_calls > 0:
+                details.append(f"{deadline_calls} deadline")
+            if details:
+                failed_txt += f" ({', '.join(details)})"
             row += f" {failed_txt} / {tool_retries} retry |"
         lines.append(row)
     lines.append("")
@@ -344,15 +353,24 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             tool_failed_attempts = int(lv.get("tool_failed_attempts", 0) or 0)
             tool_timeout_attempts = int(lv.get("tool_timeout_attempts", 0) or 0)
             tool_timeout_calls = int(lv.get("tool_timeout_calls", 0) or 0)
+            tool_deadline_attempts = int(lv.get("tool_deadline_attempts", 0) or 0)
+            tool_deadline_calls = int(lv.get("tool_deadline_calls", 0) or 0)
             if tool_attempts > 0 and (
                 tool_retries > 0 or tool_failed_attempts > 0 or tool_failed_calls > 0
                 or tool_timeout_attempts > 0 or tool_timeout_calls > 0
+                or tool_deadline_attempts > 0 or tool_deadline_calls > 0
             ):
                 rate = float(lv.get("tool_failure_rate", 0.0) or 0.0)
                 timeout_txt = ""
                 if tool_timeout_attempts > 0:
                     timeout_rate = float(lv.get("tool_timeout_rate", 0.0) or 0.0)
-                    timeout_txt = f", {tool_timeout_calls} timeout calls, timeout {timeout_rate * 100:.1f}%"
+                    timeout_txt += f", {tool_timeout_calls} timeout calls, timeout {timeout_rate * 100:.1f}%"
+                if tool_deadline_attempts > 0 or tool_deadline_calls > 0:
+                    deadline_rate = float(lv.get("tool_deadline_rate", 0.0) or 0.0)
+                    timeout_txt += (
+                        f", {tool_deadline_calls} deadline calls, "
+                        f"deadline {deadline_rate * 100:.1f}%"
+                    )
                 notes.append(
                     f"- Tool faults ({tag} {level_label(key)}): {tool_failed_calls} final failed / "
                     f"{tool_retries} retry / {tool_attempts} attempts "
@@ -369,10 +387,12 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
         tool_fail_rate = r.get("tool_fail_rate")
         tool_retry_cap = r.get("max_tool_retries")
         tool_timeout_ms = r.get("tool_timeout_ms")
+        tool_deadline_ms = r.get("tool_deadline_ms")
         if (
             (isinstance(tool_fail_rate, (int, float)) and tool_fail_rate > 0)
             or (isinstance(tool_retry_cap, int) and tool_retry_cap > 0)
             or (isinstance(tool_timeout_ms, (int, float)) and tool_timeout_ms > 0)
+            or (isinstance(tool_deadline_ms, (int, float)) and tool_deadline_ms > 0)
         ):
             policy_note = (
                 f"- Tool policy ({tag}): fail_rate={tool_fail_rate or 0}, "
@@ -385,6 +405,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                 )
             if isinstance(tool_timeout_ms, (int, float)) and tool_timeout_ms > 0:
                 policy_note += f", timeout_ms={tool_timeout_ms:g}"
+            if isinstance(tool_deadline_ms, (int, float)) and tool_deadline_ms > 0:
+                policy_note += f", deadline_ms={tool_deadline_ms:g}"
             notes.append(policy_note)
         prompt_file = r.get("prompt_file")
         if isinstance(prompt_file, dict):

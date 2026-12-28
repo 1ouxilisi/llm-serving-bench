@@ -601,7 +601,7 @@ def test_gate_server_side_checks():
     assert ok["passed"] is True
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
     assert {"server_prefix_cache_hit_rate", "server_kv_cache_usage_max", "server_preemptions"} <= metrics
-    assert ok["schema_version"] == "1.6"
+    assert ok["schema_version"] == "1.7"
     md = gate.render_markdown(ok)
     assert "server prefix cache hit rate" in md and "50.0%" in md
 
@@ -630,7 +630,7 @@ def test_gate_retry_and_truncated_rate_checks(tmp_path):
     cand["levels"][0].update({"retry_rate": 0.25, "truncated_rate": 0.05})
     ok = gate.evaluate_gate(base, cand, max_retry_rate=0.5, max_truncated_rate=0.1)
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.6"
+    assert ok["schema_version"] == "1.7"
     assert ok["thresholds"]["max_retry_rate"] == 0.5
     assert ok["thresholds"]["max_truncated_rate"] == 0.1
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
@@ -687,7 +687,7 @@ def test_gate_itl_checks(tmp_path):
     cand = _with_itl(6.0, 9.0)
     ok = gate.evaluate_gate(base, cand, max_itl_p95_ms=10.0, max_itl_max_ms=12.0)
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.6"
+    assert ok["schema_version"] == "1.7"
     assert ok["thresholds"]["max_itl_p95_ms"] == 10.0
     assert ok["thresholds"]["max_itl_max_ms"] == 12.0
     metrics = {ch["metric"] for ch in ok["levels"][0]["checks"]}
@@ -727,7 +727,7 @@ def test_gate_itl_checks(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.6"
+    assert saved["schema_version"] == "1.7"
     assert saved["thresholds"]["max_itl_p95_ms"] == 10.0
     assert saved["thresholds"]["max_itl_max_ms"] == 12.0
 
@@ -754,7 +754,7 @@ def test_gate_tool_fault_checks(tmp_path):
         max_tool_wait_increase_pct=25.0,
     )
     assert ok["passed"] is True
-    assert ok["schema_version"] == "1.6"
+    assert ok["schema_version"] == "1.7"
     assert ok["thresholds"]["max_tool_failure_rate"] == 0.3
     assert ok["thresholds"]["max_tool_retry_rate"] == 0.2
     assert ok["thresholds"]["max_tool_wait_increase_pct"] == 25.0
@@ -820,7 +820,7 @@ def test_gate_tool_fault_checks(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.6"
+    assert saved["schema_version"] == "1.7"
     assert saved["thresholds"]["max_tool_failure_rate"] == 0.3
     assert saved["thresholds"]["max_tool_retry_rate"] == 0.2
     assert saved["thresholds"]["max_tool_wait_increase_pct"] == 25.0
@@ -974,7 +974,7 @@ def test_end_to_end_mock_open_loop_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["load_mode"] == "open"
         assert data["request_rates"] == [10.0, 20.0]
         assert data["duration_s"] == 0.2
@@ -1586,7 +1586,7 @@ def test_end_to_end_mock_bench_and_analyze(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["slo_ttft_ms"] == 1000.0 and data["slo_tpot_ms"] == 10.0
         assert data["tag"] == "mock_tp1_cache_on"
         assert [lv["concurrency"] for lv in data["levels"]] == [1, 2]
@@ -1642,7 +1642,7 @@ def test_end_to_end_mock_dataset_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "replay_sample.jsonl"
@@ -1696,7 +1696,7 @@ def test_end_to_end_mock_soak_timeseries(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["load_mode"] == "closed"
         assert data["soak_seconds"] == 0.4 and data["bucket_seconds"] == 0.1
         assert data["num_prompts"] is None
@@ -1782,7 +1782,7 @@ def test_end_to_end_mock_tool_calling_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["prompt_mode"] == "dataset"
         pf = data["prompt_file"]
         assert pf["type"] == "jsonl" and pf["name"] == "tool_replay_sample.jsonl"
@@ -2108,7 +2108,7 @@ def test_end_to_end_mock_tool_delay_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["max_tool_rounds"] == 2 and data["tool_delay_ms"] == 10.0
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["tool_records"] == 2
@@ -2167,7 +2167,7 @@ def test_end_to_end_mock_tool_delay_jitter_sequential(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["tool_delay_jitter_ms"] == 5.0
         assert data["tool_exec_mode"] == "sequential"
         assert data["tool_delay_ms"] is None
@@ -2216,7 +2216,7 @@ def test_end_to_end_mock_tool_failure_retry(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["tool_fail_rate"] == 1.0
         assert data["max_tool_retries"] == 1
         assert data["tool_retry_backoff_ms"] == 0.0
@@ -2285,7 +2285,7 @@ def test_end_to_end_mock_tool_loop_replay(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["max_tool_rounds"] == 3
         pf = data["prompt_file"]
         assert pf["records"] == 2 and pf["multi_turn_records"] == 1
@@ -2348,7 +2348,7 @@ def test_end_to_end_mock_retry_transient_failure(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["max_retries"] == 2
         assert data["retry_backoff_ms"] == 1.0 and data["retry_backoff_max_ms"] == 5.0
         level = data["levels"][0]
@@ -2452,7 +2452,7 @@ def test_end_to_end_mock_strict_stream_truncation(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         strict_data = json.loads(strict_out.read_text(encoding="utf-8"))
-        assert strict_data["schema_version"] == "2.19"
+        assert strict_data["schema_version"] == "2.20"
         assert strict_data["strict_stream"] is True
         strict_level = strict_data["levels"][0]
         assert strict_level["ok"] == 3 and strict_level["fail"] == 1
@@ -2525,7 +2525,7 @@ def test_end_to_end_mock_itl_samples(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         level = data["levels"][0]
         assert level["ok"] == 2 and level["fail"] == 0
         assert level["itl_sample_count"] == 8
@@ -2723,7 +2723,7 @@ def test_gate_tool_timeout_rate_check(tmp_path):
     base = _with_timeout(0.125, 0.0625, 0.125)
     cand = _with_timeout(0.25, 0.125, 0.25)
     ok = gate.evaluate_gate(base, cand, max_tool_timeout_rate=0.3)
-    assert ok["passed"] is True and ok["schema_version"] == "1.6"
+    assert ok["passed"] is True and ok["schema_version"] == "1.7"
     assert ok["thresholds"]["max_tool_timeout_rate"] == 0.3
     md = gate.render_markdown(ok)
     assert "candidate tool timeout rate <= 30.00%" in md
@@ -2757,7 +2757,7 @@ def test_gate_tool_timeout_rate_check(tmp_path):
     ])
     assert rc == 0
     saved = json.loads(out_json.read_text(encoding="utf-8"))
-    assert saved["schema_version"] == "1.6"
+    assert saved["schema_version"] == "1.7"
     assert saved["thresholds"]["max_tool_timeout_rate"] == 0.3
 
 
@@ -2786,7 +2786,7 @@ def test_end_to_end_mock_tool_timeout_policy(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["tool_timeout_ms"] == 100.0
         assert data["tool_fail_rate"] == 0.0 and data["max_tool_retries"] == 1
         assert data["prompt_file"]["tool_policy_records"] == 2
@@ -2827,7 +2827,7 @@ def test_end_to_end_mock_tool_timeout_policy(tmp_path):
         )
         assert proc3.returncode == 0, proc3.stderr + proc3.stdout
         saved = json.loads(gate_json.read_text(encoding="utf-8"))
-        assert saved["schema_version"] == "1.6"
+        assert saved["schema_version"] == "1.7"
         assert saved["thresholds"]["max_tool_timeout_rate"] == 0.7
         assert saved["passed"] is True
     finally:
@@ -2848,7 +2848,7 @@ def test_load_prompt_file_tool_retry_policy_validation(tmp_path):
     loaded, meta = bench.load_prompt_file(path)
     assert meta["tool_policy_records"] == 1 and meta["tool_policy_rules"] == 1
     assert meta["tool_policy_keys"] == {
-        "fail_rate": 0, "timeout_ms": 0, "max_retries": 1, "retry_backoff_ms": 1,
+        "fail_rate": 0, "timeout_ms": 0, "deadline_ms": 0, "max_retries": 1, "retry_backoff_ms": 1,
         "retry_backoff_mode": 0, "retry_backoff_max_ms": 0,
     }
     assert loaded[0]["tool_policies"] == {"get_weather": {"max_retries": 2, "retry_backoff_ms": 25.0}}
@@ -2957,7 +2957,7 @@ def test_report_per_tool_policy_summary_note():
         "type": "jsonl", "name": "tool_retry_policy_sample.jsonl", "records": 2,
         "tool_records": 2, "tool_policy_records": 2, "tool_policy_rules": 2,
         "tool_policy_keys": {
-            "fail_rate": 2, "timeout_ms": 0, "max_retries": 2, "retry_backoff_ms": 1,
+            "fail_rate": 2, "timeout_ms": 0, "deadline_ms": 0, "max_retries": 2, "retry_backoff_ms": 1,
             "retry_backoff_mode": 0, "retry_backoff_max_ms": 0,
         },
     }
@@ -2994,12 +2994,12 @@ def test_end_to_end_mock_tool_retry_policy(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["max_tool_retries"] == 2 and data["tool_retry_backoff_ms"] == 5.0
         assert data["prompt_file"]["tool_policy_records"] == 2
         assert data["prompt_file"]["tool_policy_rules"] == 2
         assert data["prompt_file"]["tool_policy_keys"] == {
-            "fail_rate": 2, "timeout_ms": 0, "max_retries": 2, "retry_backoff_ms": 1,
+            "fail_rate": 2, "timeout_ms": 0, "deadline_ms": 0, "max_retries": 2, "retry_backoff_ms": 1,
             "retry_backoff_mode": 0, "retry_backoff_max_ms": 0,
         }
         level = data["levels"][0]
@@ -3035,7 +3035,7 @@ def test_end_to_end_mock_tool_retry_policy(tmp_path):
         )
         assert proc3.returncode == 0, proc3.stderr + proc3.stdout
         saved = json.loads(gate_json.read_text(encoding="utf-8"))
-        assert saved["schema_version"] == "1.6" and saved["passed"] is True
+        assert saved["schema_version"] == "1.7" and saved["passed"] is True
     finally:
         server.terminate()
         try:
@@ -3056,7 +3056,7 @@ def test_load_prompt_file_tool_backoff_mode_validation(tmp_path):
     loaded, meta = bench.load_prompt_file(path)
     assert meta["tool_policy_records"] == 1 and meta["tool_policy_rules"] == 1
     assert meta["tool_policy_keys"] == {
-        "fail_rate": 0, "timeout_ms": 0, "max_retries": 0, "retry_backoff_ms": 0,
+        "fail_rate": 0, "timeout_ms": 0, "deadline_ms": 0, "max_retries": 0, "retry_backoff_ms": 0,
         "retry_backoff_mode": 1, "retry_backoff_max_ms": 1,
     }
     assert loaded[0]["tool_policies"] == {
@@ -3183,7 +3183,7 @@ def test_report_tool_exponential_backoff_notes():
         "type": "jsonl", "name": "tool_exp_backoff_sample.jsonl", "records": 2,
         "tool_records": 2, "tool_policy_records": 2, "tool_policy_rules": 2,
         "tool_policy_keys": {
-            "fail_rate": 2, "timeout_ms": 0, "max_retries": 1, "retry_backoff_ms": 1,
+            "fail_rate": 2, "timeout_ms": 0, "deadline_ms": 0, "max_retries": 1, "retry_backoff_ms": 1,
             "retry_backoff_mode": 1, "retry_backoff_max_ms": 0,
         },
     }
@@ -3226,7 +3226,7 @@ def test_end_to_end_mock_tool_exponential_backoff(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr + proc.stdout
         data = json.loads(out.read_text(encoding="utf-8"))
-        assert data["schema_version"] == "2.19"
+        assert data["schema_version"] == "2.20"
         assert data["max_tool_retries"] == 3
         assert data["tool_retry_backoff_ms"] == 10.0
         assert data["tool_retry_backoff_mode"] == "exponential"
@@ -3234,7 +3234,7 @@ def test_end_to_end_mock_tool_exponential_backoff(tmp_path):
         assert data["prompt_file"]["tool_policy_records"] == 2
         assert data["prompt_file"]["tool_policy_rules"] == 2
         assert data["prompt_file"]["tool_policy_keys"] == {
-            "fail_rate": 2, "timeout_ms": 0, "max_retries": 1, "retry_backoff_ms": 1,
+            "fail_rate": 2, "timeout_ms": 0, "deadline_ms": 0, "max_retries": 1, "retry_backoff_ms": 1,
             "retry_backoff_mode": 1, "retry_backoff_max_ms": 0,
         }
         level = data["levels"][0]
@@ -3272,7 +3272,7 @@ def test_end_to_end_mock_tool_exponential_backoff(tmp_path):
         )
         assert proc3.returncode == 0, proc3.stderr + proc3.stdout
         saved = json.loads(gate_json.read_text(encoding="utf-8"))
-        assert saved["schema_version"] == "1.6" and saved["passed"] is True
+        assert saved["schema_version"] == "1.7" and saved["passed"] is True
     finally:
         server.terminate()
         try:
@@ -3280,3 +3280,301 @@ def test_end_to_end_mock_tool_exponential_backoff(tmp_path):
         except subprocess.TimeoutExpired:
             server.kill()
 
+
+
+
+def test_load_prompt_file_tool_deadline_validation(tmp_path):
+    tool = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+    path = tmp_path / "deadline_policy.jsonl"
+    rec = {
+        "id": "p1", "prompt": "weather?", "tools": [tool],
+        "tool_policies": {"get_weather": {"deadline_ms": 25}},
+    }
+    path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    loaded, meta = bench.load_prompt_file(path)
+    assert meta["tool_policy_records"] == 1 and meta["tool_policy_rules"] == 1
+    assert meta["tool_policy_keys"] == {
+        "fail_rate": 0, "timeout_ms": 0, "deadline_ms": 1, "max_retries": 0,
+        "retry_backoff_ms": 0, "retry_backoff_mode": 0, "retry_backoff_max_ms": 0,
+    }
+    assert loaded[0]["tool_policies"] == {"get_weather": {"deadline_ms": 25.0}}
+
+    for bad in (
+        {"prompt": "x", "tools": [tool], "tool_policies": {"a": {"deadline_ms": -1}}},
+        {"prompt": "x", "tools": [tool], "tool_policies": {"a": {"deadline_ms": True}}},
+        {"prompt": "x", "tools": [tool], "tool_policies": {"a": {"deadline_ms": "25"}}},
+        {"prompt": "x", "tools": [tool], "tool_policies": {"a": {"deadline_ms": None}}},
+    ):
+        badpath = tmp_path / "bad_deadline_policy.jsonl"
+        badpath.write_text(json.dumps(bad) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            bench.load_prompt_file(badpath)
+
+
+def test_simulate_tool_round_deadline_cut_and_override():
+    calls = {0: {"name": "get_weather", "arguments": "{}"},
+             1: {"name": "lookup_order", "arguments": "{}"}}
+    policies = {"lookup_order": {
+        "deadline_ms": 40, "max_retries": 2, "retry_backoff_ms": 15,
+        "retry_backoff_mode": "fixed",
+    }}
+    plan = bench._simulate_tool_round(
+        calls, {"get_weather": 15, "lookup_order": 10}, 0,
+        fail_rate=1.0, max_retries=3, retry_backoff_ms=10, deadline_ms=30,
+        tool_policies=policies,
+    )
+    # weather: 15 fail + 10 backoff + remaining 5 deadline cut = 30.
+    w = plan["outcomes"][0]
+    assert w["kind"] == "deadline" and w["deadline_exceeded"] is True
+    assert w["timed_out"] is False and w["attempts"] == 2 and w["retries"] == 1
+    assert w["failed_attempts"] == 2 and w["timeout_attempts"] == 0
+    assert w["deadline_attempts"] == 1 and w["wait_ms"] == 30.0
+    # order: 10 fail + 15 + 10 fail = 35, then backoff 15 exhausts remaining 5.
+    o = plan["outcomes"][1]
+    assert o["kind"] == "deadline" and o["deadline_exceeded"] is True
+    assert o["timed_out"] is False and o["attempts"] == 2 and o["retries"] == 1
+    assert o["failed_attempts"] == 2 and o["deadline_attempts"] == 0
+    assert o["wait_ms"] == 40.0
+    assert plan["attempts"] == 4 and plan["retries"] == 2
+    assert plan["failed_attempts"] == 4 and plan["failed_calls"] == 2
+    assert plan["deadline_attempts"] == 1 and plan["deadline_calls"] == 2
+    assert plan["timeout_attempts"] == 0 and plan["timeout_calls"] == 0
+    assert plan["wait_ms"] == 40.0
+    sequential = bench._simulate_tool_round(
+        calls, {"get_weather": 15, "lookup_order": 10}, 0, exec_mode="sequential",
+        fail_rate=1.0, max_retries=3, retry_backoff_ms=10, deadline_ms=30,
+        tool_policies=policies,
+    )
+    assert sequential["wait_ms"] == 70.0
+
+    # Per-attempt timeout smaller than the remaining deadline stays a timeout.
+    timeout_only = bench._simulate_tool_round(
+        {0: {"name": "a", "arguments": "{}"}}, {"a": 80}, 0,
+        fail_rate=0.0, timeout_ms=50, deadline_ms=200, max_retries=0,
+    )
+    t = timeout_only["outcomes"][0]
+    assert t["kind"] == "timeout" and t["timed_out"] is True
+    assert t["deadline_exceeded"] is False and t["wait_ms"] == 50.0
+    assert timeout_only["timeout_calls"] == 1 and timeout_only["deadline_calls"] == 0
+
+    # Plenty of deadline and policy deadline_ms=0 disabling the global cap.
+    fast = bench._simulate_tool_round(
+        {0: {"name": "a", "arguments": "{}"}}, {"a": 5}, 0,
+        fail_rate=0.0, deadline_ms=10,
+    )
+    assert fast["outcomes"][0]["kind"] is None and fast["outcomes"][0]["wait_ms"] == 5.0
+    disabled = bench._simulate_tool_round(
+        {0: {"name": "a", "arguments": "{}"}}, {"a": 15}, 0,
+        fail_rate=0.0, deadline_ms=10,
+        tool_policies={"a": {"deadline_ms": 0}},
+    )
+    assert disabled["outcomes"][0]["kind"] is None and disabled["outcomes"][0]["wait_ms"] == 15.0
+
+
+def test_one_request_deadline_feeds_deadline_error(monkeypatch):
+    tool_messages: list[tuple[str, str]] = []
+
+    async def fake_stream(session, url, payload, headers, timeout_s, t0, round_idx):
+        if round_idx == 1:
+            return {
+                "ok": True, "ttft_ms": 5.0, "chunks": 3, "usage_tokens": 3,
+                "usage_prompt_tokens": 4, "content": "", "finish_reason": "tool_calls",
+                "tool_calls": {0: {"id": "call_1", "name": "echo", "arguments": "{}"}},
+                "stream_complete": True, "itl_ms": [10.0, 20.0],
+            }
+        last = payload["messages"][-1]
+        tool_messages.append((str(last.get("role")), str(last.get("content"))))
+        return {
+            "ok": True, "ttft_ms": 12.0, "chunks": 2, "usage_tokens": 2,
+            "usage_prompt_tokens": 4, "content": "ok", "finish_reason": "stop",
+            "tool_calls": {}, "stream_complete": True, "itl_ms": [30.0],
+        }
+
+    monkeypatch.setattr(bench, "_stream_round", fake_stream)
+    res = asyncio.run(bench.one_request(
+        None, "http://example", "m", "hi", 4, 5.0,
+        tools=[{"type": "function", "function": {"name": "echo", "parameters": {}}}],
+        tool_results={"echo": '{"ok":true}'},
+        max_tool_rounds=2, tool_delay_ms=15.0, tool_deadline_ms=30.0,
+        tool_fail_rate=1.0, max_tool_retries=3, tool_retry_backoff_ms=10.0,
+    ))
+    assert res["ok"] is True and res["rounds"] == 2
+    assert tool_messages == [("tool", bench.DEFAULT_TOOL_DEADLINE_ERROR)]
+    assert bench.DEFAULT_TOOL_DEADLINE_ERROR == '{"error":"tool_deadline_exceeded"}'
+    assert res["tool_attempts"] == 2 and res["tool_retries"] == 1
+    assert res["tool_failed_calls"] == 1 and res["tool_failed_attempts"] == 2
+    assert res["tool_deadline_attempts"] == 1 and res["tool_deadline_calls"] == 1
+    assert res["tool_timeout_attempts"] == 0 and res["tool_timeout_calls"] == 0
+    assert res["tool_wait_ms"] == 30.0
+
+
+def test_summarize_and_report_tool_deadline_metrics():
+    results = [
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 1.0, "latency_ms": 150.0, "tokens": 5,
+         "tool_calls": 1, "tool_attempts": 2, "tool_retries": 1,
+         "tool_failed_calls": 1, "tool_failed_attempts": 2,
+         "tool_timeout_attempts": 0, "tool_timeout_calls": 0,
+         "tool_deadline_attempts": 1, "tool_deadline_calls": 1},
+        {"ok": True, "ttft_ms": 10.0, "tpot_ms": 1.0, "latency_ms": 140.0, "tokens": 5,
+         "tool_calls": 0, "tool_attempts": 0, "tool_retries": 0,
+         "tool_failed_calls": 0, "tool_failed_attempts": 0,
+         "tool_timeout_attempts": 0, "tool_timeout_calls": 0,
+         "tool_deadline_attempts": 0, "tool_deadline_calls": 0},
+    ]
+    s = bench.summarize_level(1, results, 1.0, 8)
+    assert s["tool_deadline_attempts"] == 1 and s["tool_deadline_calls"] == 1
+    assert s["tool_deadline_rate"] == 0.5
+    legacy = bench.summarize_level(1, [{"ok": True, "ttft_ms": 1.0, "tpot_ms": 1.0,
+                                        "latency_ms": 2.0, "tokens": 1}], 1.0, 8)
+    assert legacy["tool_deadline_attempts"] == 0 and legacy["tool_deadline_rate"] == 0.0
+
+    run = _fake_run("deadline_tp1_cache_on", [s])
+    run["tool_deadline_ms"] = 30.0
+    run["max_tool_retries"] = 3
+    run["tool_retry_backoff_ms"] = 10.0
+    report, summary = analyze.build_report([run])
+    assert "1 failed (1 deadline) / 1 retry" in report
+    assert "Tool faults (deadline_tp1_cache_on c=1): 1 final failed / 1 retry / 2 attempts" in report
+    assert "1 deadline calls, deadline 50.0%" in report
+    assert "deadline_ms=30" in report
+    assert summary["runs"][0]["tool_deadline_ms"] == 30.0
+    assert summary["runs"][0]["peak"]["tool_deadline_rate"] == 0.5
+
+
+def test_gate_tool_deadline_rate_check(tmp_path):
+    def _with_deadline(failure, retry, deadline, attempts=12):
+        run = _fake_run("tool_deadline", [_level(1, 100.0, 200.0)])
+        run["levels"][0].update({
+            "tool_attempts": attempts,
+            "tool_retries": int(round(attempts * retry)),
+            "tool_failed_calls": 0,
+            "tool_failed_attempts": int(round(attempts * failure)),
+            "tool_failure_rate": failure,
+            "tool_retry_rate": retry,
+            "tool_deadline_rate": deadline,
+            "avg_tool_wait_ms": 50.0,
+        })
+        return run
+
+    base = _with_deadline(0.125, 0.0625, 0.25)
+    cand = _with_deadline(0.25, 0.125, 0.5)
+    ok = gate.evaluate_gate(base, cand, max_tool_deadline_rate=0.6)
+    assert ok["passed"] is True and ok["schema_version"] == "1.7"
+    assert ok["thresholds"]["max_tool_deadline_rate"] == 0.6
+    md = gate.render_markdown(ok)
+    assert "candidate tool deadline rate <= 60.00%" in md
+    assert "| c=1 | tool deadline rate | 25.00% | 50.00% | +25.00pp | 60.00% max | PASS |" in md
+
+    bad = _with_deadline(0.5, 0.25, 0.8)
+    res = gate.evaluate_gate(base, bad, max_tool_deadline_rate=0.6)
+    assert res["passed"] is False
+    assert {f["metric"] for f in res["failures"]} == {"tool_deadline_rate"}
+    assert "tool deadline rate: 80.00% > allowed 60.00%" in gate.render_markdown(res)
+
+    legacy = _fake_run("tool_fail", [_level(1, 100.0, 200.0)])
+    legacy["levels"][0].update({"tool_attempts": 8, "tool_failure_rate": 0.0, "tool_retry_rate": 0.0})
+    missing = gate.evaluate_gate(legacy, legacy, max_tool_deadline_rate=0.6)
+    assert missing["passed"] is False
+    assert any("candidate tool_deadline_rate is missing (run bench.py v0.25+" in f["detail"] for f in missing["failures"])
+
+    no_tools = _with_deadline(0.0, 0.0, 0.0, attempts=0)
+    zero = gate.evaluate_gate(base, no_tools, max_tool_deadline_rate=0.6)
+    assert zero["passed"] is False
+    assert any("tool_attempts is 0" in f["detail"] for f in zero["failures"])
+
+    base_path = tmp_path / "base.json"
+    cand_path = tmp_path / "cand.json"
+    base_path.write_text(json.dumps(base), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand), encoding="utf-8")
+    out_json = tmp_path / "gate.json"
+    rc = gate.main([
+        "--baseline", str(base_path), "--candidate", str(cand_path),
+        "--max-tool-deadline-rate", "0.6", "--json-out", str(out_json),
+    ])
+    assert rc == 0
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["schema_version"] == "1.7"
+    assert saved["thresholds"]["max_tool_deadline_rate"] == 0.6
+
+
+def test_end_to_end_mock_tool_deadline(tmp_path):
+    port = _free_port()
+    env = os.environ.copy()
+    env["MOCK_PREFILL_MS"] = "1"
+    env["MOCK_TOKEN_MS"] = "0"
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "tools.mock_server:app",
+         "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        _wait_health(port)
+        out = tmp_path / "tool_deadline.json"
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "bench.py"),
+             "--base-url", f"http://127.0.0.1:{port}", "--model", "mock",
+             "--prompt-file", str(ROOT / "examples" / "tool_deadline_sample.jsonl"),
+             "--max-tool-rounds", "2", "--max-tool-retries", "3",
+             "--tool-retry-backoff-ms", "10", "--tool-deadline-ms", "30",
+             "--concurrency", "1", "--num-prompts", "4", "--output-tokens", "16",
+             "--warmup", "0", "--tag", "mock_tool_deadline_tp1_cache_on", "--out", str(out)],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+        data = json.loads(out.read_text(encoding="utf-8"))
+        assert data["schema_version"] == "2.20"
+        assert data["tool_deadline_ms"] == 30.0
+        assert data["max_tool_retries"] == 3
+        assert data["tool_retry_backoff_ms"] == 10.0
+        assert data["prompt_file"]["tool_policy_records"] == 2
+        assert data["prompt_file"]["tool_policy_rules"] == 2
+        assert data["prompt_file"]["tool_policy_keys"] == {
+            "fail_rate": 2, "timeout_ms": 0, "deadline_ms": 1, "max_retries": 1,
+            "retry_backoff_ms": 1, "retry_backoff_mode": 1, "retry_backoff_max_ms": 0,
+        }
+        level = data["levels"][0]
+        assert level["ok"] == 4 and level["fail"] == 0
+        assert level["tool_attempts"] == 8 and level["tool_retries"] == 4
+        assert level["tool_failed_calls"] == 4 and level["tool_failed_attempts"] == 8
+        assert level["tool_deadline_attempts"] == 2 and level["tool_deadline_calls"] == 4
+        assert level["tool_timeout_attempts"] == 0 and level["tool_timeout_calls"] == 0
+        assert level["tool_retry_rate"] == 0.5 and level["tool_failure_rate"] == 1.0
+        assert level["tool_deadline_rate"] == 0.5
+        assert level["avg_tool_wait_ms"] == 35.0
+
+        report_path = tmp_path / "report.md"
+        proc2 = subprocess.run(
+            [sys.executable, str(ROOT / "analyze.py"), str(tmp_path),
+             "--out", str(report_path), "--json-out", str(tmp_path / "summary.json")],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc2.returncode == 0, proc2.stderr + proc2.stdout
+        report = report_path.read_text(encoding="utf-8")
+        assert "4 failed (4 deadline) / 4 retry" in report
+        assert "Tool faults (mock_tool_deadline_tp1_cache_on c=1): 4 final failed / 4 retry / 8 attempts" in report
+        assert "4 deadline calls, deadline 50.0%" in report
+        assert "max_tool_retries=3, retry_backoff=10.0 ms, deadline_ms=30" in report
+        assert "2 rule(s) across 2 record(s) (fail_rate=2, deadline_ms=1, max_retries=1, retry_backoff_ms=1, retry_backoff_mode=1)" in report
+        summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+        assert summary["runs"][0]["tool_deadline_ms"] == 30.0
+        assert summary["runs"][0]["peak"]["tool_deadline_rate"] == 0.5
+        assert summary["runs"][0]["peak"]["avg_tool_wait_ms"] == 35.0
+
+        gate_json = tmp_path / "gate.json"
+        proc3 = subprocess.run(
+            [sys.executable, str(ROOT / "gate.py"),
+             "--baseline", str(out), "--candidate", str(out),
+             "--max-tool-failure-rate", "1.0", "--max-tool-retry-rate", "0.5",
+             "--max-tool-deadline-rate", "0.5", "--max-tool-wait-increase-pct", "0",
+             "--json-out", str(gate_json)],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        assert proc3.returncode == 0, proc3.stderr + proc3.stdout
+        saved = json.loads(gate_json.read_text(encoding="utf-8"))
+        assert saved["schema_version"] == "1.7" and saved["passed"] is True
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()

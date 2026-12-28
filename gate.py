@@ -48,6 +48,7 @@ METRIC_LABELS = {
     "tool_failure_rate": "tool failure rate",
     "tool_retry_rate": "tool retry rate",
     "tool_timeout_rate": "tool timeout rate",
+    "tool_deadline_rate": "tool deadline rate",
     "avg_tool_wait_ms": "avg tool wait ms",
     "itl_p95_ms": "ITL p95 ms",
     "itl_max_ms": "ITL max ms",
@@ -171,6 +172,7 @@ def evaluate_gate(
     max_tool_failure_rate: float | None = None,
     max_tool_retry_rate: float | None = None,
     max_tool_timeout_rate: float | None = None,
+    max_tool_deadline_rate: float | None = None,
     max_tool_wait_increase_pct: float | None = None,
     max_itl_p95_ms: float | None = None,
     max_itl_max_ms: float | None = None,
@@ -345,6 +347,7 @@ def evaluate_gate(
             max_tool_failure_rate is not None
             or max_tool_retry_rate is not None
             or max_tool_timeout_rate is not None
+            or max_tool_deadline_rate is not None
         ):
             b_attempts_raw = b.get("tool_attempts")
             k_attempts_raw = k.get("tool_attempts")
@@ -353,6 +356,7 @@ def evaluate_gate(
                 ("tool_failure_rate", max_tool_failure_rate),
                 ("tool_retry_rate", max_tool_retry_rate),
                 ("tool_timeout_rate", max_tool_timeout_rate),
+                ("tool_deadline_rate", max_tool_deadline_rate),
             ):
                 if threshold is None:
                     continue
@@ -360,7 +364,11 @@ def evaluate_gate(
                 k_raw = k.get(metric)
                 b_val = float(b_raw) if isinstance(b_raw, (int, float)) else None
                 if not isinstance(k_raw, (int, float)):
-                    since = "v0.22+" if metric == "tool_timeout_rate" else "v0.19+"
+                    since = (
+                        "v0.22+" if metric == "tool_timeout_rate"
+                        else "v0.25+" if metric == "tool_deadline_rate"
+                        else "v0.19+"
+                    )
                     checks.append(_check(
                         metric, b_val, None, passed=False,
                         detail=f"candidate {metric} is missing (run bench.py {since} with a tool-loop workload)",
@@ -711,6 +719,7 @@ def evaluate_gate(
         "max_tool_failure_rate": max_tool_failure_rate,
         "max_tool_retry_rate": max_tool_retry_rate,
         "max_tool_timeout_rate": max_tool_timeout_rate,
+        "max_tool_deadline_rate": max_tool_deadline_rate,
         "max_tool_wait_increase_pct": max_tool_wait_increase_pct,
         "max_itl_p95_ms": max_itl_p95_ms,
         "max_itl_max_ms": max_itl_max_ms,
@@ -726,7 +735,7 @@ def evaluate_gate(
         "allow_missing": allow_missing,
     }
     return {
-        "schema_version": "1.6",
+        "schema_version": "1.7",
         "baseline": {
             "path": baseline_path,
             "tag": base_run.get("tag"),
@@ -755,7 +764,8 @@ def _fmt_value(metric: str, value: Any) -> str:
         return "n/a"
     if metric in (
         "error_rate", "retry_rate", "truncated_rate",
-        "tool_failure_rate", "tool_retry_rate", "tool_timeout_rate", "slo_attainment",
+        "tool_failure_rate", "tool_retry_rate", "tool_timeout_rate",
+        "tool_deadline_rate", "slo_attainment",
         "stability_max_error_rate", "stability_slo_attainment_min",
     ):
         return f"{value * 100:.2f}%"
@@ -773,7 +783,8 @@ def _fmt_value(metric: str, value: Any) -> str:
 def _fmt_delta(metric: str, ch: dict[str, Any]) -> str:
     if metric in (
         "error_rate", "retry_rate", "truncated_rate",
-        "tool_failure_rate", "tool_retry_rate", "tool_timeout_rate", "slo_attainment",
+        "tool_failure_rate", "tool_retry_rate", "tool_timeout_rate",
+        "tool_deadline_rate", "slo_attainment",
         "output_tps_drift_pct", "ttft_p95_drift_pct",
         "output_tps_cv_pct", "stability_max_error_rate", "stability_slo_attainment_min",
         "server_prefix_cache_hit_rate", "server_kv_cache_usage_max",
@@ -800,6 +811,7 @@ def _fmt_threshold(metric: str, threshold: Any) -> str:
     if metric in (
         "error_rate", "retry_rate", "truncated_rate",
         "tool_failure_rate", "tool_retry_rate", "tool_timeout_rate",
+        "tool_deadline_rate",
     ):
         return f"{threshold * 100:.2f}% max"
     if metric == "avg_tool_wait_ms":
@@ -853,6 +865,8 @@ def render_markdown(result: dict[str, Any]) -> str:
         lines[-1] += f"; candidate tool retry rate <= {th['max_tool_retry_rate'] * 100:.2f}%"
     if th.get("max_tool_timeout_rate") is not None:
         lines[-1] += f"; candidate tool timeout rate <= {th['max_tool_timeout_rate'] * 100:.2f}%"
+    if th.get("max_tool_deadline_rate") is not None:
+        lines[-1] += f"; candidate tool deadline rate <= {th['max_tool_deadline_rate'] * 100:.2f}%"
     if th.get("max_tool_wait_increase_pct") is not None:
         lines[-1] += f"; avg tool wait increase <= {th['max_tool_wait_increase_pct']:.1f}%"
     if th.get("max_itl_p95_ms") is not None:
@@ -927,6 +941,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="optional max candidate tool-attempt retry rate (0-1; requires v0.19+ tool-loop run with tool attempts)")
     ap.add_argument("--max-tool-timeout-rate", type=float, default=None,
                     help="optional max candidate tool-attempt timeout rate (0-1; requires v0.22+ tool-loop run with timeout stats)")
+    ap.add_argument("--max-tool-deadline-rate", type=float, default=None,
+                    help="optional max candidate tool deadline-call rate per tool attempt (0-1; requires v0.25+ tool-loop run with deadline stats)")
     ap.add_argument("--max-tool-wait-increase-pct", type=float, default=None,
                     help="optional max candidate avg_tool_wait_ms increase vs baseline in %%")
     ap.add_argument("--max-itl-p95-ms", type=float, default=None,
@@ -976,6 +992,7 @@ def main(argv: list[str] | None = None) -> int:
         max_tool_failure_rate=args.max_tool_failure_rate,
         max_tool_retry_rate=args.max_tool_retry_rate,
         max_tool_timeout_rate=args.max_tool_timeout_rate,
+        max_tool_deadline_rate=args.max_tool_deadline_rate,
         max_tool_wait_increase_pct=args.max_tool_wait_increase_pct,
         max_itl_p95_ms=args.max_itl_p95_ms,
         max_itl_max_ms=args.max_itl_max_ms,

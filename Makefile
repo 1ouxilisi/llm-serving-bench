@@ -1,4 +1,4 @@
-.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-retry mock-truncated mock-soak mock-soak-itl mock-tool-fail mock-tool-slo mock-tool-timeout mock-tool-retry-policy mock-tool-exp-backoff dry-run gate gate-example gate-tool-fail gate-tool-timeout gate-tool-retry-policy gate-tool-exp-backoff
+.PHONY: install test mock mock-open mock-replay mock-tools mock-tool-loop mock-tool-delay mock-tool-jitter mock-retry mock-truncated mock-soak mock-soak-itl mock-tool-fail mock-tool-slo mock-tool-timeout mock-tool-retry-policy mock-tool-exp-backoff mock-tool-deadline dry-run gate gate-example gate-tool-fail gate-tool-timeout gate-tool-retry-policy gate-tool-exp-backoff gate-tool-deadline
 
 install:
 	python3 -m pip install -r requirements.txt
@@ -42,6 +42,9 @@ mock-tool-retry-policy:
 mock-tool-exp-backoff:
 	MOCK=1 PROMPT_FILE=examples/tool_exp_backoff_sample.jsonl MAX_TOOL_ROUNDS=2 MAX_TOOL_RETRIES=3 TOOL_RETRY_BACKOFF_MS=10 TOOL_RETRY_BACKOFF_MODE=exponential TOOL_RETRY_BACKOFF_MAX_MS=25 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-exp-backoff PORT=18024 bash run_all.sh
 
+mock-tool-deadline:
+	MOCK=1 PROMPT_FILE=examples/tool_deadline_sample.jsonl MAX_TOOL_ROUNDS=2 MAX_TOOL_RETRIES=3 TOOL_RETRY_BACKOFF_MS=10 TOOL_DEADLINE_MS=30 NUM_PROMPTS=4 RESULTS_DIR=results/mock-tool-deadline PORT=18025 bash run_all.sh
+
 mock-retry:
 	MOCK=1 WARMUP=0 TPS=1 CONCURRENCY=1 NUM_PROMPTS=4 MAX_RETRIES=2 RETRY_BACKOFF_MS=1 RETRY_BACKOFF_MAX_MS=10 MOCK_FAIL_COUNT=2 MOCK_FAIL_STATUS=429 RESULTS_DIR=results/mock-retry PORT=18017 bash run_all.sh
 
@@ -71,6 +74,9 @@ gate-tool-timeout:
 
 gate-tool-retry-policy:
 	python3 gate.py --baseline results/mock-tool-retry-policy/mock_tp1_cache_on.json --candidate results/mock-tool-retry-policy/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 --max-tool-wait-increase-pct 0 --out results/mock-tool-retry-policy/gate.md --json-out results/mock-tool-retry-policy/gate.json
+
+gate-tool-deadline:
+	python3 gate.py --baseline results/mock-tool-deadline/mock_tp1_cache_on.json --candidate results/mock-tool-deadline/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.5 --max-tool-deadline-rate 0.5 --max-tool-wait-increase-pct 0 --out results/mock-tool-deadline/gate.md --json-out results/mock-tool-deadline/gate.json
 
 gate-tool-exp-backoff:
 	python3 gate.py --baseline results/mock-tool-exp-backoff/mock_tp1_cache_on.json --candidate results/mock-tool-exp-backoff/mock_tp1_cache_on.json --max-tool-failure-rate 1.0 --max-tool-retry-rate 0.75 --max-tool-wait-increase-pct 0 --out results/mock-tool-exp-backoff/gate.md --json-out results/mock-tool-exp-backoff/gate.json

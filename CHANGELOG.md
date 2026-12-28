@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.25.0 — 2026-12-28
+
+- `bench.py` 新增工具调用总 deadline：CLI `--tool-deadline-ms`（默认 0 关闭，必须 >=0）与 JSONL `tool_policies.deadline_ms`（>=0 数值，0 为该工具关闭，未设置回退全局）；非法值/布尔/字符串带行号报错。单个调用累计尝试延迟、超时等待与重试退避。
+- 语义：每次尝试可用等待为 `min(timeout_ms, 剩余 deadline)`；被 deadline 截断的尝试记为 `kind=deadline`（`deadline_attempts`），仍受单次 timeout 约束的记为 `kind=timeout`；业务失败后若退避等待 >= 剩余 deadline，则等待截到剩余预算并直接以 `kind=deadline` 结束。重试耗尽后 deadline 调用回填 `{"error":"tool_deadline_exceeded"}`；`deadline` 调用计入 `tool_failed_calls` 但不计入 `timed_out` / `tool_timeout_calls`。
+- 请求新增 `tool_deadline_attempts` / `tool_deadline_calls`，档位新增同名字段与 `tool_deadline_rate = tool_deadline_calls / tool_attempts`；顶层新增 `tool_deadline_ms`；`prompt_file.tool_policy_keys` 增加 `deadline_ms`；bench schema 升至 `2.20`，User-Agent 升至 `llm-serving-bench/2.20`。
+- `analyze.py` 在工具故障列与说明追加 deadline（`N failed (M deadline) / R retry`、`D deadline calls, deadline X%`），`Tool policy` 追加 `deadline_ms`，summary 保留新字段；`run_all.sh` 新增 `TOOL_DEADLINE_MS` 透传。
+- `gate.py` 新增可选 `--max-tool-deadline-rate`（0–1）：候选 `tool_deadline_rate` 超限、字段缺失（提示需 v0.25+）或 `tool_attempts=0` 直接判失败；Markdown/JSON 阈值、表格、失败明细同步输出；gate schema 升至 `1.7`。
+- 新增示例 `examples/tool_deadline_sample.jsonl`；Makefile 新增 `mock-tool-deadline`（PORT 18025）与 `gate-tool-deadline`；CI 新增 tool-deadline 冒烟（PORT 18016）与门禁检查。mock 下 4 请求合计 8 次尝试、4 次重试、4 个失败调用、`tool_deadline_attempts=2`、`tool_deadline_calls=4`、`tool_deadline_rate=50%`、`tool_failure_rate=100%`、`tool_retry_rate=50%`、`avg_tool_wait_ms=35ms`。
+- 测试增至 95 项（Linux 95 passed）：新增 `deadline_ms` 加载与非法值校验、deadline 截断/退避耗尽/单次 timeout 优先/策略关闭 deadline 模拟、`one_request` deadline 错误回填、档位与报告 deadline 指标、gate deadline 率通过/超限/缺字段/零尝试/CLI、mock 端到端 deadline（含 gate）；全部 schema 断言更新至 2.20 / gate 1.7；README 新增 v0.25.0 章节并更新参数、环境变量、文件表、验证与已知限制。
+
 ## v0.24.0 — 2026-12-28
 
 - `bench.py` 工具重试新增固定 / 指数退避与上限：CLI 新增 `--tool-retry-backoff-mode {fixed,exponential}`（默认 `fixed`）与 `--tool-retry-backoff-max-ms`（默认 2000，指数模式要求 max >= base）；JSONL `tool_policies` 新增可选 `retry_backoff_mode`（fixed/exponential）与 `retry_backoff_max_ms`（>=0）按工具覆盖，未知/非法值带行号报错。指数模式第 k 次失败后的等待为 `min(max, base × 2^(k-1))`；业务失败与超时共用生效策略；固定模式行为与旧版一致。
