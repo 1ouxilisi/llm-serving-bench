@@ -25,7 +25,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-POLICY_KEY_ORDER = ("fail_rate", "timeout_ms", "max_retries", "retry_backoff_ms")
+POLICY_KEY_ORDER = (
+    "fail_rate", "timeout_ms", "max_retries", "retry_backoff_ms",
+    "retry_backoff_mode", "retry_backoff_max_ms",
+)
 
 TAG_RE = re.compile(r"^(?P<mock>mock_)?tp(?P<tp>\d+)_cache_(?P<cache>on|off)$")
 
@@ -227,6 +230,8 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
             "tool_fail_rate": r.get("tool_fail_rate"),
             "max_tool_retries": r.get("max_tool_retries"),
             "tool_retry_backoff_ms": r.get("tool_retry_backoff_ms"),
+            "tool_retry_backoff_mode": r.get("tool_retry_backoff_mode"),
+            "tool_retry_backoff_max_ms": r.get("tool_retry_backoff_max_ms"),
             "tool_timeout_ms": r.get("tool_timeout_ms"),
             "tool_exec_mode": r.get("tool_exec_mode"),
             "slo_ttft_ms": r.get("slo_ttft_ms"),
@@ -374,6 +379,10 @@ def build_report(runs: list[dict[str, Any]]) -> tuple[str, dict[str, Any]]:
                 f"max_tool_retries={tool_retry_cap or 0}, "
                 f"retry_backoff={r.get('tool_retry_backoff_ms', 0)} ms"
             )
+            if r.get("tool_retry_backoff_mode") == "exponential":
+                policy_note += (
+                    f" (exponential, max={r.get('tool_retry_backoff_max_ms', 0)} ms)"
+                )
             if isinstance(tool_timeout_ms, (int, float)) and tool_timeout_ms > 0:
                 policy_note += f", timeout_ms={tool_timeout_ms:g}"
             notes.append(policy_note)

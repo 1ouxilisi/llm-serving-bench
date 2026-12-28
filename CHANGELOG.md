@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.24.0 — 2026-12-28
+
+- `bench.py` 工具重试新增固定 / 指数退避与上限：CLI 新增 `--tool-retry-backoff-mode {fixed,exponential}`（默认 `fixed`）与 `--tool-retry-backoff-max-ms`（默认 2000，指数模式要求 max >= base）；JSONL `tool_policies` 新增可选 `retry_backoff_mode`（fixed/exponential）与 `retry_backoff_max_ms`（>=0）按工具覆盖，未知/非法值带行号报错。指数模式第 k 次失败后的等待为 `min(max, base × 2^(k-1))`；业务失败与超时共用生效策略；固定模式行为与旧版一致。
+- `_simulate_tool_round` 新增 `retry_backoff_mode` / `retry_backoff_max_ms` 参数与 outcome 字段；`one_request` 与三个压测循环透传；顶层输出新增 `tool_retry_backoff_mode` / `tool_retry_backoff_max_ms`；`prompt_file.tool_policy_keys` 增加两个字段计数；bench schema 升至 `2.19`，User-Agent 升至 `llm-serving-bench/2.19`（gate schema 保持 `1.6`）。
+- `analyze.py` 在指数模式时把 `Tool policy` 行显示为 `retry_backoff=X ms (exponential, max=Y ms)`，summary 保留两个新字段；`run_all.sh` 新增 `TOOL_RETRY_BACKOFF_MODE` / `TOOL_RETRY_BACKOFF_MAX_MS` 透传。
+- 新增示例 `examples/tool_exp_backoff_sample.jsonl`；Makefile 新增 `mock-tool-exp-backoff`（PORT 18024）与 `gate-tool-exp-backoff`；CI 新增 tool-exp-backoff 冒烟（PORT 18015）及门禁检查。mock 下 4 请求合计 14 次尝试、10 次重试、4 个失败调用、`tool_retry_rate=71.43%`、`tool_failure_rate=100%`、`avg_tool_wait_ms=67.5ms`。
+- 测试增至 89 项（Linux 89 passed）：新增退避模式/上限字段加载与非法值校验、指数递增与上限截断/按工具固定覆盖/超时复用模拟、`one_request` 指数与按工具覆盖、报告指数说明与 summary、mock 端到端指数退避（含 gate）；全部 schema 断言更新至 2.19；README 新增 v0.24.0 章节并更新参数、环境变量、文件表与已知限制。
+
 ## v0.23.0 — 2026-12-28
 
 - `bench.py` `tool_policies` 新增按工具重试策略：每条工具规则可选 `max_retries`（>=0 整数）与 `retry_backoff_ms`（>=0 数值），可与已有 `fail_rate`、`timeout_ms` 组合；未知键、负值、布尔、非整数等非法输入在加载 JSONL 时带行号报错。`max_retries=0` 为单个工具关闭重试（覆盖全局 `--max-tool-retries`），`retry_backoff_ms=0` 关闭该工具退避；未设置字段回退全局 CLI。
